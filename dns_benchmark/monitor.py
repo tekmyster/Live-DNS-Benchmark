@@ -289,6 +289,32 @@ def option_results(sample, check):
     return results
 
 
+def failure_reason(sample, check, option="DNS check"):
+    """Describe the measured failure, separately from debounced target health."""
+    if option != "DNS check":
+        if option_results(sample, check).get(option) != "Fail":
+            return ""
+        if option == "DNSSEC request (DO)" and not sample.dnssec_requested:
+            return "The query did not request DNSSEC data (DO)."
+        if sample.status in ("TIMEOUT", "ERROR", "TRUNCATED") or sample.latency_ms is None:
+            prefix = "TCP retry failed" if option == "UDP retry" else "No complete DNS reply to evaluate " + option
+            return f"{prefix}: {sample.detail or sample.status}"
+        if option == "Require AD":
+            return "The resolver did not assert authenticated data (AD)."
+        return f"{option} failed: {sample.detail or sample.status}"
+    if sample.healthy:
+        return ""
+    if sample.detail:
+        return sample.detail
+    if sample.status != check.expected_status:
+        return f"Expected {check.expected_status}; received {sample.status}."
+    if check.require_ad and not sample.authenticated_data:
+        return "The resolver did not assert authenticated data (AD)."
+    if check.allowed_answers:
+        return "The DNS answer did not match the configured allowed addresses."
+    return "The response failed the configured DNS check."
+
+
 @dataclass
 class TargetState:
     state: str = "UNKNOWN"

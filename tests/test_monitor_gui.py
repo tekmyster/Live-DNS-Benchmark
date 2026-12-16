@@ -226,3 +226,120 @@ def test_health_reports_each_option_and_comparison_keeps_channel_colors(window):
     color = window.series_color(tcp)
     window.check_var.set(tcp["channel"])
     assert window.series_color(window.selected_rows()[0]) == color
+
+
+def test_health_does_not_hide_failure_behind_twelve_passing_channels(window):
+    resolvers = tuple(Resolver(f"DNS {index:02}", f"192.0.2.{index+1}") for index in range(13))
+    window.apply_profile(Profile(resolvers, (Check("App", "app.corp.example"),)))
+    stamp = datetime.now(timezone.utc).isoformat()
+    for index, (target, check) in enumerate(window.monitor.jobs):
+        failed = index == 12
+        window.monitor.record(Observation(stamp, target.name, target.address, "", target.family, check.name,
+            check.domain, "A", "udp", "TIMEOUT" if failed else "NOERROR", None if failed else 5, not failed,
+            detail="The DNS query timed out." if failed else "", cycle_id=stamp))
+    window.refresh()
+    assert any(3 in values for values in window.health_matrix)
+
+
+def test_health_redraws_a_failure_when_history_is_full_and_state_unchanged(window):
+    profile = replace(window.profile, resolvers=window.profile.resolvers[:1], history_samples=10)
+    window.apply_profile(profile)
+    target, check = window.monitor.jobs[0]
+    now = datetime.now(timezone.utc)
+    for index in range(10):
+        window.monitor.record(Observation((now-timedelta(seconds=10-index)).isoformat(), target.name,
+            target.address, "", target.family, check.name, check.domain, "A", "udp", "NOERROR", 150, True))
+    window.refresh()
+    window.monitor.record(Observation(now.isoformat(), target.name, target.address, "", target.family,
+        check.name, check.domain, "A", "udp", "TIMEOUT", None, False, detail="DNS timeout"))
+    window.refresh()
+    assert window.table.set(window.table.get_children()[0], "Result") == "Fail"
+    assert any(3 in values for values in window.health_matrix)
+
+
+def test_failure_list_and_health_cell_show_exact_reason_after_recovery(window):
+    from types import SimpleNamespace
+    resolver = window.profile.resolvers[0]
+    check = Check("Signed", "signed.corp.example", transports=("udp",), dnssec=True, require_ad=True)
+    window.apply_profile(Profile((resolver,), (check,)))
+    target, job = window.monitor.jobs[0]
+    stamp = datetime.now(timezone.utc)
+    failed = Observation(stamp.isoformat(), target.name, target.address, "", target.family, job.name, job.domain,
+        "A", "udp", "NOERROR", 5, False, ("192.0.2.80",), "Resolver did not assert AD.",
+        requested_transport="udp", dnssec_requested=True, authenticated_data=False)
+    window.monitor.record(failed)
+    window.refresh()
+    key = next(key for key in window.failures.get_children() if window.failures.set(key, "Test") == "Require AD")
+    assert window.failures.set(key, "Latest") == "Fail"
+    assert "did not assert authenticated data" in window.failures.set(key, "Reason")
+    assert "did not assert AD" in window.result_detail.get("1.0", "end")
+    window.monitor.record(replace(failed, timestamp=(stamp+timedelta(seconds=1)).isoformat(), healthy=True, authenticated_data=True, detail=""))
+    window.refresh()
+    assert window.failures.set(key, "Latest") == "Pass"  # Historical failure is retained.
+    window.failures.selection_set(key)
+    window.select_failure()
+    assert "Fail" in window.result_detail.get("1.0", "end")
+    assert failed.timestamp in window.result_detail.get("1.0", "end")
+    option_row = next(index for index, label in enumerate(window.health_labels) if label.endswith("Require AD"))
+    window.pick_health_cell(SimpleNamespace(inaxes=window.figures["health"].axes[0], xdata=0, ydata=option_row))
+    text = window.result_detail.get("1.0", "end")
+    assert "Fail" in text and "Require AD" in text and "did not assert authenticated data" in text
+    window.pick_health_cell(SimpleNamespace(inaxes=window.figures["health"].axes[0], xdata=1, ydata=option_row))
+    assert "Pass" in window.result_detail.get("1.0", "end")
+
+
+def test_health_pages_cover_all_channels_and_failures_are_first(window):
+    resolvers = tuple(Resolver(f"DNS {index:02}", f"192.0.2.{index+1}") for index in range(25))
+    window.apply_profile(Profile(resolvers, (Check("App", "app.corp.example"),)))
+    stamp = datetime.now(timezone.utc).isoformat()
+    for index, (target, check) in enumerate(window.monitor.jobs):
+        failed = index == 24
+        window.monitor.record(Observation(stamp, target.name, target.address, "", target.family, check.name,
+            check.domain, "A", "udp", "REFUSED" if failed else "NOERROR", 5, not failed, cycle_id=stamp))
+    window.refresh()
+    assert len(window.health_labels) == 24
+    assert "DNS 24" in window.health_labels[0] and window.health_matrix[0] == [3]
+    first = set(window.health_labels)
+    assert "Expected NOERROR; received REFUSED" in window.result_detail.get("1.0", "end")
+    window.health_page.set(2)
+    window.refresh()
+    assert len(window.health_labels) == 1
+    assert len(first | set(window.health_labels)) == 25
+    assert window.failures.get_children()  # Failure list remains across pages.
+    assert "1 failed outside chart" in window.scope_note.get()
+
+
+def test_failed_retry_wins_over_not_exercised_in_same_cycle(window):
+    resolver = window.profile.resolvers[0]
+    window.apply_profile(Profile((resolver,), (Check("App", "app.corp.example", transports=("udp",), udp_fallback=True),)))
+    target, check = window.monitor.jobs[0]
+    stamp = datetime.now(timezone.utc).isoformat()
+    failed = Observation(stamp, target.name, target.address, "", target.family, check.name, check.domain,
+        "A", "tcp-fallback", "TIMEOUT", None, False, detail="TCP retry timed out", requested_transport="udp", cycle_id=stamp)
+    window.monitor.record(failed)
+    window.monitor.record(replace(failed, transport="udp", status="NOERROR", latency_ms=5, healthy=True, detail=""))
+    window.refresh()
+    row = next(index for index, label in enumerate(window.health_labels) if label.endswith("UDP retry"))
+    assert window.health_matrix[row] == [3]
+    assert window.health_cells[row][0][0] == failed
+
+
+def test_older_failure_remains_inspectable_outside_the_sixty_cycle_chart(window):
+    target = window.profile.resolvers[0]
+    check = window.profile.checks[0]
+    window.apply_profile(Profile((target,), (check,), history_samples=100))
+    now = datetime.now(timezone.utc)
+    for index in range(61):
+        stamp = (now-timedelta(seconds=61-index)).isoformat()
+        window.monitor.record(Observation(stamp, target.name, target.address, "", target.family, check.name, check.domain,
+            "A", "udp", "TIMEOUT" if index == 0 else "NOERROR", None if index == 0 else 5, index != 0,
+            detail="Earlier DNS timeout" if index == 0 else "", cycle_id=stamp))
+    window.refresh()
+    assert len(window.health_matrix[0]) == 60 and set(window.health_matrix[0]) == {1}
+    key = window.failures.get_children()[0]
+    assert window.failures.set(key, "Latest") == "Pass"
+    assert window.failures.set(key, "Reason") == "Earlier DNS timeout"
+    assert "last 60 cycles" in window.health_scope.get()
+    window.failures.selection_set(key)
+    window.select_failure()
+    assert "Earlier DNS timeout" in window.result_detail.get("1.0", "end")

@@ -16,7 +16,7 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
 from .monitor import (Check, HistoryStore, Monitor, Profile, RECORD_TYPES, Resolver, Runner,
-                      channel_rows, export_samples, report_text, option_results)
+                      channel_rows, export_samples, report_text, option_results, failure_reason)
 
 STATE_LABEL = {"UNKNOWN": "Not checked", "HEALTHY": "Healthy", "DEGRADED": "Degraded",
                "DOWN": "Down", "STALE": "Stale"}
@@ -292,6 +292,9 @@ class MonitorWindow(tk.Toplevel):
         self.last_render = None
         self.point_sources = {}
         self.response_samples = {}
+        self.current_rows = {}
+        self.failure_samples = {}
+        self.health_cells = []
         self.configure(background="#f4f6f8")
         style = ttk.Style(self)
         style.theme_use("clam")
@@ -373,6 +376,11 @@ class MonitorWindow(tk.Toplevel):
         table_x.grid(row=1, column=0, sticky="ew")
         self.table.configure(yscrollcommand=table_y.set, xscrollcommand=table_x.set)
         self.table.tag_configure("failed", foreground="#a32e40")
+        self.result_detail = tk.Text(self.metrics_frame, height=3, wrap="word", font=("Segoe UI", 10), relief="flat", padx=6, pady=4)
+        self.result_detail.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self.result_detail.insert("1.0", "Select a test or a health-history cell to see its result and failure reason.")
+        self.result_detail.configure(state="disabled")
+        self.table.bind("<<TreeviewSelect>>", self.show_selected_result)
         self.table.bind("<Double-1>", self.details)
         self.table.bind("<Return>", self.details)
         self.tabs = ttk.Notebook(self.dashboard)
@@ -393,6 +401,37 @@ class MonitorWindow(tk.Toplevel):
                 self.inspector.pack(fill="x")
                 self.inspector.insert("1.0", "No response selected.")
                 self.inspector.configure(state="disabled")
+            if name == "health":
+                failures = ttk.LabelFrame(frame, text="Recent failures · latest occurrence per test in the selected window", padding=5)
+                failures.pack(side="top", fill="x")
+                self.failure_summary = tk.StringVar(value="No completed probes yet.")
+                ttk.Label(failures, textvariable=self.failure_summary, wraplength=1100).pack(fill="x")
+                failure_body = ttk.Frame(failures)
+                failure_body.pack(fill="x")
+                failure_columns = ("UTC", "Resolver", "Domain / method", "Test", "Latest", "Reason")
+                self.failures = ttk.Treeview(failure_body, columns=failure_columns, show="headings", height=3, selectmode="browse")
+                for column in failure_columns:
+                    self.failures.heading(column, text=column)
+                    self.failures.column(column, width=330 if column == "Reason" else 170 if column != "Latest" else 90, minwidth=75, stretch=False)
+                self.failures.grid(row=0, column=0, sticky="nsew")
+                failure_body.columnconfigure(0, weight=1)
+                failure_y = ttk.Scrollbar(failure_body, command=self.failures.yview)
+                failure_y.grid(row=0, column=1, sticky="ns")
+                failure_x = ttk.Scrollbar(failure_body, orient="horizontal", command=self.failures.xview)
+                failure_x.grid(row=1, column=0, sticky="ew")
+                self.failures.configure(yscrollcommand=failure_y.set, xscrollcommand=failure_x.set)
+                self.failures.tag_configure("failed", foreground="#a32e40")
+                self.failures.bind("<<TreeviewSelect>>", self.select_failure)
+                self.failures.bind("<Return>", self.select_failure)
+                health_controls = ttk.Frame(frame, padding=5)
+                health_controls.pack(side="top", fill="x")
+                ttk.Label(health_controls, text="Health page").pack(side="left")
+                self.health_page = tk.IntVar(value=1)
+                self.health_page_select = ttk.Combobox(health_controls, textvariable=self.health_page, values=(1,), width=5, state="readonly")
+                self.health_page_select.pack(side="left", padx=6)
+                self.health_page_select.bind("<<ComboboxSelected>>", lambda event: setattr(self, "last_render", None))
+                self.health_scope = tk.StringVar(value="All selected tests · failures first · 24 channels per page")
+                ttk.Label(health_controls, textvariable=self.health_scope, wraplength=900).pack(side="left")
             figure = Figure(figsize=(10, 4), dpi=100, facecolor="#f4f6f8")
             plot_parent = frame
             if name in ("health", "comparison"):
@@ -411,6 +450,8 @@ class MonitorWindow(tk.Toplevel):
             self.figures[name], self.canvases[name] = figure, canvas
             if name == "trends":
                 canvas.mpl_connect("pick_event", self.pick_sample)
+            elif name == "health":
+                canvas.mpl_connect("button_press_event", self.pick_health_cell)
         responses_frame = ttk.Frame(self.tabs)
         self.tabs.add(responses_frame, text="Responses")
         response_cols = ("UTC", "Resolver", "Domain / method", "Status", "ms", "Answer")
@@ -461,6 +502,7 @@ class MonitorWindow(tk.Toplevel):
 
     def filter_changed(self, event=None):
         self.last_render = None
+        self.health_page.set(1)
 
     def configure_profile(self):
         if not self.runner or not self.runner.running:
@@ -476,6 +518,11 @@ class MonitorWindow(tk.Toplevel):
                 return
         self.profile = profile
         self.monitor = monitor
+        self.current_rows = {}
+        self.failure_samples = {}
+        self.health_cells = []
+        self.point_sources = {}
+        self.response_samples = {}
         self.runner = None
         self.configure_filters()
         self.filter_changed()
@@ -554,11 +601,13 @@ class MonitorWindow(tk.Toplevel):
             button.configure(state="disabled" if running else "normal")
         if self.monitor:
             rows = self.selected_rows()
+            self.current_rows = {row["row_id"]: row for row in rows}
             healthy = sum(row["state"] == "HEALTHY" for row in rows)
             attention = sum(row["state"] in ("DEGRADED", "DOWN") for row in rows)
             stale = sum(row["state"] == "STALE" for row in rows)
             unknown = sum(row["state"] == "UNKNOWN" for row in rows)
-            self.summary.set(f"{healthy} healthy   ·   {attention} need attention   ·   {stale} stale   ·   {unknown} not checked   ·   {sum(row['stats']['attempts'] for row in rows)} probes in window")
+            latest_failed = sum(bool(row["samples"]) and not row["samples"][-1].healthy for row in rows)
+            self.summary.set(f"{latest_failed} latest tests failed   ·   {healthy} healthy   ·   {attention} need attention   ·   {stale} stale   ·   {unknown} not checked   ·   {sum(row['stats']['attempts'] for row in rows)} probes in window")
             for item in self.table.get_children():
                 if item not in [row["row_id"] for row in rows]:
                     self.table.delete(item)
@@ -583,10 +632,12 @@ class MonitorWindow(tk.Toplevel):
                 else:
                     self.table.insert("", "end", iid=row["row_id"], values=values, tags=tags)
             events = self.monitor.event_snapshot()
-            signature = (self.monitor.rounds, self.check_var.get(), self.family_var.get(), self.window_var.get(), self.resolver_var.get(), len(events),
-                         tuple((row["row_id"], len(row["samples"]), row["state"]) for row in rows))
+            signature = (self.monitor.rounds, self.check_var.get(), self.family_var.get(), self.window_var.get(), self.resolver_var.get(), len(events), self.health_page.get(),
+                         tuple((row["row_id"], len(row["samples"]), row["state"], row["samples"][-1] if row["samples"] else None) for row in rows))
             if signature != self.last_render:
+                self.refresh_failures(rows)
                 self.draw_charts(rows)
+                self.show_selected_result()
                 selected_samples = sorted((sample for row in rows for sample in row["samples"]), key=lambda sample: sample.timestamp, reverse=True)[:500]
                 for item in self.responses.get_children():
                     self.responses.delete(item)
@@ -623,13 +674,15 @@ class MonitorWindow(tk.Toplevel):
         return colorsys.hsv_to_rgb((.56 + index*.61803398875) % 1, .65, .68)
 
     def draw_charts(self, rows):
+        all_rows = rows
         all_count = len(rows)
         rows = rows[:12]
-        self.scope_note.set(f"Charts: {len(rows)} of {all_count} channels · filter to focus" if all_count else "Configure domains and connection methods to begin.")
+        omitted_failures = sum(bool(row["samples"]) and not row["samples"][-1].healthy for row in all_rows[12:])
+        self.scope_note.set(f"Timeline/comparison: {len(rows)}/{all_count} · {omitted_failures} failed outside chart · Health covers all pages" if all_count else "Configure domains and connection methods to begin.")
         for name, figure in self.figures.items():
             figure.clear()
-            if name == "health" and rows:
-                self.draw_health(figure, rows)
+            if name == "health" and all_rows:
+                self.draw_health(figure, all_rows)
             elif name == "comparison" and any(row["samples"] for row in rows):
                 self.draw_comparison(figure, rows)
             elif name == "trends" and any(row["samples"] for row in rows):
@@ -705,6 +758,17 @@ class MonitorWindow(tk.Toplevel):
         figure.tight_layout(pad=1.8, rect=(0, .05, 1, .96))
 
     def draw_health(self, figure, rows):
+        # Never let the comparison's best-first 12-channel limit hide failures.
+        rows = sorted(rows, key=lambda row: (0 if row["samples"] and not row["samples"][-1].healthy else 1 if any(not sample.healthy for sample in row["samples"]) else 2,
+                                             row["resolver"].name, row["channel"]))
+        pages = max(1, math.ceil(len(rows)/24))
+        page = min(max(1, self.health_page.get()), pages)
+        self.health_page.set(page)
+        self.health_page_select.configure(values=tuple(range(1, pages+1)))
+        start = (page-1)*24
+        self.health_scope.set(f"Channels {start+1}–{min(start+24, len(rows))} of {len(rows)} · page {page}/{pages} · last 60 cycles · failures first · click a cell for details")
+        rows = rows[start:start+24]
+        self.health_cells = []
         timestamps = sorted({sample.cycle_id or sample.timestamp for row in rows for sample in row["samples"]})[-60:]
         timestamps = timestamps or [""]
         matrix, labels = [], []
@@ -712,6 +776,7 @@ class MonitorWindow(tk.Toplevel):
             check, names = self.outcome_names(row)
             for option in names:
                 buckets = {}
+                sources = {}
                 for sample in row["samples"]:
                     if option == "DNS check":
                         state = 3 if not sample.healthy else 2 if sample.latency_ms is not None and sample.latency_ms > self.profile.slow_ms else 1
@@ -719,8 +784,12 @@ class MonitorWindow(tk.Toplevel):
                         result = option_results(sample, check).get(option, "Not exercised")
                         state = {"Pass": 1, "Fail": 3, "Not exercised": 4}[result]
                     stamp = sample.cycle_id or sample.timestamp
-                    buckets[stamp] = max(buckets.get(stamp, 0), state)
+                    priority = {0: 0, 4: 1, 1: 2, 2: 3, 3: 4}
+                    if priority[state] >= priority[buckets.get(stamp, 0)]:
+                        buckets[stamp] = state
+                        sources[stamp] = (sample, option)
                 matrix.append([buckets.get(timestamp, 0) for timestamp in timestamps])
+                self.health_cells.append([sources.get(timestamp) for timestamp in timestamps])
                 labels.append(f"{row['label']} · {option}")
         self.health_labels = labels
         self.health_matrix = matrix
@@ -738,7 +807,7 @@ class MonitorWindow(tk.Toplevel):
         ticks = sorted(set((0, len(timestamps)//2, len(timestamps)-1)))
         axis.set_xticks(ticks, [timestamps[index][11:19] if timestamps[index] else "Not checked" for index in ticks])
         axis.set_xlabel("UTC cycle start · DNSSEC request success is not signature-chain validation", fontsize=8)
-        axis.set_title("Individual test outcomes · P pass / S slow / F fail / N not exercised / — no sample", loc="left", fontsize=9)
+        axis.set_title("Individual test outcomes · click a cell · P pass / S slow / F fail / N not exercised / — no sample", loc="left", fontsize=9)
         figure.legend(handles=[Patch(color=color, label=label) for color, label in (("#24806d", "Pass"), ("#bd7a26", "Slow"), ("#b44552", "Fail"), ("#c9d5e0", "Not exercised"), ("#dfe5e9", "No sample"))],
                       loc="lower center", bbox_to_anchor=(.5, .005), frameon=False, fontsize=7, ncol=5)
         figure.tight_layout(pad=1.8, rect=(0, .07, 1, .97))
@@ -807,7 +876,86 @@ class MonitorWindow(tk.Toplevel):
             target.spines[["top", "right"]].set_visible(False)
         figure.subplots_adjust(left=.18, right=.97, top=.9, bottom=.16)
 
+    def display_result(self, sample, option="DNS check"):
+        check = next(check for resolver, check in self.monitor.jobs if resolver.name == sample.resolver and check.name == sample.check)
+        outcome = ("Pass" if sample.healthy else "Fail") if option == "DNS check" else option_results(sample, check).get(option, "Not exercised")
+        reason = failure_reason(sample, check, option)
+        text = (f"{outcome} · {sample.resolver} ({sample.address}) · {sample.domain} {sample.record_type} · {sample.check} · {option}\n"
+                f"{sample.timestamp} · {sample.status} · requested {sample.requested_transport or sample.transport}; actual {sample.transport} · "
+                f"expected {check.expected_status} · {fmt(sample.latency_ms, 2)} ms\n"
+                f"{reason or ('Retry was not triggered by truncation.' if outcome == 'Not exercised' else 'The configured test passed.')} "
+                f"Answer: {'; '.join(sample.answers) or '(none)'}")
+        self.result_detail.configure(state="normal")
+        self.result_detail.delete("1.0", "end")
+        self.result_detail.insert("1.0", text)
+        self.result_detail.configure(state="disabled")
+
+    def show_selected_result(self, event=None):
+        key = self.table.selection()[0] if self.table.selection() else None
+        row = self.current_rows.get(key)
+        if row is None:
+            row = next((row for row in self.current_rows.values() if row["samples"] and not row["samples"][-1].healthy), None)
+        if row and row["samples"]:
+            self.display_result(row["samples"][-1])
+        elif row:
+            self.result_detail.configure(state="normal")
+            self.result_detail.delete("1.0", "end")
+            self.result_detail.insert("1.0", f"Not checked · {row['resolver'].name} · {row['channel']} · no completed probes in the selected window.")
+            self.result_detail.configure(state="disabled")
+        else:
+            self.result_detail.configure(state="normal")
+            self.result_detail.delete("1.0", "end")
+            self.result_detail.insert("1.0", "Select a test, a health cell, or a recent failure to inspect the recorded result and reason.")
+            self.result_detail.configure(state="disabled")
+
+    def refresh_failures(self, rows):
+        failures = []
+        failed_probes = sum(not sample.healthy for row in rows for sample in row["samples"])
+        latest_failed = sum(bool(row["samples"]) and not row["samples"][-1].healthy for row in rows)
+        for row in rows:
+            if not row["samples"]:
+                continue
+            check, names = self.outcome_names(row)
+            latest = row["samples"][-1]
+            for option in names:
+                sample = next((sample for sample in reversed(row["samples"]) if (not sample.healthy if option == "DNS check" else option_results(sample, check).get(option) == "Fail")), None)
+                if sample is not None:
+                    current = ("Pass" if latest.healthy else "Fail") if option == "DNS check" else option_results(latest, check).get(option, "Not exercised")
+                    failures.append((sample, option, current, failure_reason(sample, check, option)))
+        failures.sort(key=lambda value: (value[2] == "Fail", value[0].timestamp), reverse=True)
+        self.failure_summary.set(f"Latest probes: {latest_failed} channels failed · {failed_probes} failed probes in window · {len(failures)} tests with failures · showing latest {min(1000, len(failures))}; Latest shows whether each has recovered.")
+        selected = self.failures.selection()[0] if self.failures.selection() else None
+        self.failures.delete(*self.failures.get_children())
+        self.failure_samples = {}
+        for sample, option, current, reason in failures[:1000]:
+            key = repr((sample.resolver, sample.check, option))
+            self.failure_samples[key] = (sample, option)
+            self.failures.insert("", "end", iid=key, values=(sample.timestamp, sample.resolver, sample.check, option, current, reason), tags=("failed",) if current == "Fail" else ())
+        if selected in self.failure_samples:
+            self.failures.selection_set(selected)
+
+    def select_failure(self, event=None):
+        if self.failures.selection():
+            value = self.failure_samples.get(self.failures.selection()[0])
+            if value:
+                self.display_result(*value)
+
+    def pick_health_cell(self, event):
+        if event.inaxes is None or event.xdata is None or event.ydata is None:
+            return
+        row, column = int(math.floor(event.ydata+.5)), int(math.floor(event.xdata+.5))
+        if 0 <= row < len(self.health_cells) and 0 <= column < len(self.health_cells[row]):
+            value = self.health_cells[row][column]
+            if value:
+                self.display_result(*value)
+            else:
+                self.result_detail.configure(state="normal")
+                self.result_detail.delete("1.0", "end")
+                self.result_detail.insert("1.0", "Not checked · no completed probe for this test and cycle.")
+                self.result_detail.configure(state="disabled")
+
     def inspect_sample(self, sample):
+        self.display_result(sample)
         text = (f"{sample.timestamp} · {sample.resolver} ({sample.address}, {sample.family}) · {sample.check}\n"
                 f"{sample.domain} {sample.record_type} · requested {sample.requested_transport or sample.transport}; actual {sample.transport} · "
                 f"{sample.status} · {fmt(sample.latency_ms, 2)} ms · {'healthy' if sample.healthy else 'failed check'}\n"
@@ -852,6 +1000,7 @@ class MonitorWindow(tk.Toplevel):
             "Timeline plots timed DNS replies, including failed-check replies marked x. Missing replies and collection gaps stay gaps; the lower strip includes the last 240 completed probes per visible series. Diamonds mark changed answer sets. Select points or timestamped Responses rows for exact results. Responses shows the latest 500 filtered samples; CSV exports the full filtered window; reports cover all retained channels.\n\n"
             "Median, P95 and IQR use healthy checks only. IQR describes jitter. Every configured connection method has a separate series/check label. Repeated names may use resolver caches.\n\n"
             "DNSSEC is independent of transport. DO requests DNSSEC records; optional AD checking relies on the resolver's authenticated-data assertion. This client does not independently verify signature chains. A known-bogus name with expected SERVFAIL can be configured as a separate control. TLS/HTTPS certificate validation stays enabled; a private CA bundle is optional.\n\n"
+            "Health history covers all selected channels in pages of 24, with failures first. Recent failures lists the latest failure per test across all pages, up to 1,000 entries. Latest shows recovery separately. Click a health cell or select a failure to see its exact recorded result, reason and timestamp above the charts. Timeline/comparison still show at most 12 channels; their scope label reports failures outside that chart.\n\n"
             "Down requires consecutive failures; recovery requires the configured healthy streak. Slow responses are degraded. Old samples become stale. Events are recorded locally; no external notifications are sent.\n\n"
             "Charts show a bounded window. Selecting an existing history database restores matching-profile samples; health stays unverified until fresh probes arrive. SQLite retains samples/events for the configured retention period. Closing the app stops this monitor.\n\n" + detail, parent=self)
 

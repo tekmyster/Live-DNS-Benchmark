@@ -82,10 +82,18 @@ Double-click a row or press Enter to inspect that test's latest response.
   the timeline when filters or sorting change. The status table shows success %, timeout %,
   spread (IQR), probe count and current health per method. Domain/method, resolver,
   IP-family and rolling-window filters apply to tables and charts.
-- **Health history** shows completed probe cycles, with separate rows for each
+- **Health history** plots the last 60 completed cycles in the selected window,
+  with separate rows for each
   DNS check and its enabled DNSSEC request, required AD and UDP retry outcomes.
   Pass, slow, fail, not exercised and unmeasured have distinct states; scroll
-  vertically to see every option for the displayed channels. A DO request passing
+  vertically to see every option for the displayed channels. Health covers **all**
+  selected channels in pages of 24 and puts failing channels first; use the
+  Health page selector for additional channels. It does not use the comparison
+  chart's 12-channel limit. The **Recent failures** list spans all health pages
+  and shows the latest failure per test (up to 1,000), its exact reason and UTC
+  timestamp, and its latest outcome so recovered tests are distinguishable.
+  Click a health cell, select a recent failure, or select a status row to inspect
+  its recorded result and failure reason in the detail area above the charts. A DO request passing
   means it received a complete DNS reply, not that signatures were validated.
   UDP retry is **Not exercised** unless truncation actually triggered fallback. **Events** records down/recovery and answer-set changes.
   **Conclusions** produces an exportable report with measurement caveats.
@@ -93,12 +101,14 @@ Double-click a row or press Enter to inspect that test's latest response.
 Latency statistics include healthy responses only; failures still count toward
 sample success and timeout percentages. These are sampled DNS results, not
 continuous uptime or ICMP packet loss. Expected negative responses can be healthy.
-Answer changes are informational. Old data becomes Stale; unmeasured checks are
+Answer changes are informational. The summary shows latest failed channels
+separately from debounced health. New probe results refresh the charts even when
+the bounded history is full and health has not changed. Old data becomes Stale; unmeasured checks are
 Not checked. Repeated queries may use resolver/upstream caches and do not establish
 cold-cache performance. The interval is a wait after each completed cycle.
 
 Each resolver/check/method keeps a bounded sample window (default 720), with a
-200,000-sample total configuration limit. Charts show at most 12 series at once (the timeline keeps the latest 240 probes per series);
+200,000-sample total configuration limit. Timeline/comparison show at most 12 channels at once (the timeline keeps the latest 240 probes per series); their scope label reports failed channels outside that view. Health pages include every selected channel;
 use filters to focus. The response table shows the latest 500 filtered samples,
 and events retain 1,000 entries in memory. CSV exports include all retained samples
 in the selected time window, not just visible chart series; absent timings are
