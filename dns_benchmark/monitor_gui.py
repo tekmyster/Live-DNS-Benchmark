@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import math
+import colorsys
 from pathlib import Path
 import sqlite3
 import tkinter as tk
@@ -13,12 +14,10 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.colors import ListedColormap
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch
-from matplotlib.ticker import MaxNLocator
 
-from .monitor import (Check, HistoryStore, Monitor, Profile, RECORD_TYPES, TRANSPORTS, Resolver, Runner,
-                      channel_rows, export_samples, report_text)
+from .monitor import (Check, HistoryStore, Monitor, Profile, RECORD_TYPES, Resolver, Runner,
+                      channel_rows, export_samples, report_text, option_results)
 
-COLORS = ("#176a9b", "#af601a", "#24806d", "#744c9e", "#a83b4b", "#455f72")
 STATE_LABEL = {"UNKNOWN": "Not checked", "HEALTHY": "Healthy", "DEGRADED": "Degraded",
                "DOWN": "Down", "STALE": "Stale"}
 
@@ -39,6 +38,8 @@ class ProfileEditor(tk.Toplevel):
         self.checks = list(profile.checks) if profile else []
         self.options = profile or Profile((), ())
         self.variables = {}
+        self.editing = {"resolvers": None, "checks": None}
+        self.baselines = {}
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
         tabs = ttk.Notebook(self)
@@ -49,14 +50,21 @@ class ProfileEditor(tk.Toplevel):
             frame.columnconfigure(0, weight=1)
             frame.rowconfigure(0, weight=1)
             columns = ("Name", "IP address", "Site", "DNS port") if kind == "resolvers" else ("Name", "DNS name", "Record", "Expected", "Allowed addresses")
-            tree = ttk.Treeview(frame, columns=columns, show="headings", height=5, selectmode="browse")
-            for col in columns:
+            tree_columns = columns + (("Methods", "DNSSEC", "Require AD", "UDP retry") if kind == "checks" else ())
+            tree_frame = ttk.Frame(frame)
+            tree_frame.grid(row=0, column=0, columnspan=2, sticky="nsew")
+            tree_frame.rowconfigure(0, weight=1)
+            tree_frame.columnconfigure(0, weight=1)
+            tree = ttk.Treeview(tree_frame, columns=tree_columns, show="headings", height=5, selectmode="browse")
+            for col in tree_columns:
                 tree.heading(col, text=col)
                 tree.column(col, width=150, minwidth=70)
             tree.grid(row=0, column=0, sticky="nsew")
-            scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+            scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
             scroll.grid(row=0, column=1, sticky="ns")
-            tree.configure(yscrollcommand=scroll.set)
+            horizontal = ttk.Scrollbar(tree_frame, orient="horizontal", command=tree.xview)
+            horizontal.grid(row=1, column=0, sticky="ew")
+            tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
             setattr(self, kind + "_tree", tree)
             form = ttk.Frame(frame)
             form.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(12, 6))
@@ -101,11 +109,12 @@ class ProfileEditor(tk.Toplevel):
                 self.ad_var = tk.BooleanVar(value=False)
                 self.fallback_var = tk.BooleanVar(value=False)
                 ttk.Checkbutton(security, text="Request DNSSEC (DO)", variable=self.dnssec_var).pack(side="left")
-                ttk.Checkbutton(security, text="Require resolver authentication (AD)", variable=self.ad_var).pack(side="left", padx=16)
+                ttk.Checkbutton(security, text="Require authenticated data (AD)", variable=self.ad_var).pack(side="left", padx=16)
                 ttk.Checkbutton(form, text="Allow UDP to retry truncated replies over TCP", variable=self.fallback_var).grid(row=7, column=0, columnspan=2, sticky="w")
             tree.bind("<<TreeviewSelect>>", lambda event, group=kind: self.select_row(group))
             buttons = ttk.Frame(frame)
             buttons.grid(row=2, column=0, columnspan=2, sticky="w", pady=6)
+            ttk.Button(buttons, text="New", command=lambda group=kind: self.new_row(group)).pack(side="left", padx=(0, 8))
             ttk.Button(buttons, text="Add / update", command=lambda group=kind: self.add_row(group)).pack(side="left")
             ttk.Button(buttons, text="Remove selected", command=lambda group=kind: self.remove_row(group)).pack(side="left", padx=8)
             help_text = "Probes connect to this exact IPv4/IPv6 address. DoT validates the certificate name; DoH validates the URL certificate while connecting to this IP. A private CA file adds your corporate trust bundle without changing the OS trust store." if kind == "resolvers" else "Connection checkboxes apply to this domain on every resolver. DNSSEC is independent of transport: DO requests DNSSEC data; AD checks the resolver's assertion, not local signature validation. Allowed addresses constrain A/AAAA answers."
@@ -127,6 +136,17 @@ class ProfileEditor(tk.Toplevel):
         ttk.Button(bottom, text="Apply settings", command=self.save).pack(side="right")
         ttk.Button(bottom, text="Cancel", command=self.destroy).pack(side="right", padx=8)
         self.refresh()
+        for kind in ("resolvers", "checks"):
+            self.baselines[kind] = self.form_values(kind)
+            if getattr(self, kind):
+                self.load_row(kind, 0)
+                getattr(self, kind + "_tree").selection_set("0")
+
+    def form_values(self, kind):
+        values = tuple(var.get().strip() for var in self.variables[kind])
+        if kind == "resolvers":
+            return values + tuple(var.get().strip() for var in self.endpoint_vars.values())
+        return values + tuple(var.get() for var in self.method_vars.values()) + (self.dnssec_var.get(), self.ad_var.get(), self.fallback_var.get())
 
     def refresh(self):
         for kind in ("resolvers", "checks"):
@@ -135,43 +155,97 @@ class ProfileEditor(tk.Toplevel):
                 tree.delete(item)
             for index, item in enumerate(getattr(self, kind)):
                 values = (item.name, item.address, item.site, item.port) if kind == "resolvers" else (item.name, item.domain, item.record_type, item.expected_status, ", ".join(item.allowed_answers))
+                if kind == "checks":
+                    values += (", ".join(method.upper() for method in item.transports) or "Inherited", "On" if item.dnssec else "Off", "On" if item.require_ad else "Off", "On" if item.udp_fallback else "Off")
                 tree.insert("", "end", iid=str(index), values=values)
+
+    def load_row(self, kind, index):
+        item = getattr(self, kind)[index]
+        values = (item.name, item.address, item.site, item.port) if kind == "resolvers" else (item.name, item.domain, item.record_type, item.expected_status, ", ".join(item.allowed_answers))
+        for var, value in zip(self.variables[kind], values):
+            var.set(value)
+        if kind == "resolvers":
+            for key, var in self.endpoint_vars.items():
+                var.set(getattr(item, key))
+        else:
+            inherited = tuple(dict.fromkeys(resolver.transport for resolver in self.resolvers)) or ("udp",)
+            for key, var in self.method_vars.items():
+                var.set(key in (item.transports or inherited))
+            self.dnssec_var.set(item.dnssec)
+            self.ad_var.set(item.require_ad)
+            self.fallback_var.set(item.udp_fallback)
+        self.editing[kind] = index
+        self.baselines[kind] = self.form_values(kind)
 
     def select_row(self, kind):
         tree = getattr(self, kind + "_tree")
-        if tree.selection():
-            for var, value in zip(self.variables[kind], tree.item(tree.selection()[0], "values")):
-                var.set(value)
-            item = getattr(self, kind)[int(tree.selection()[0])]
-            if kind == "resolvers":
-                for key, var in self.endpoint_vars.items():
-                    var.set(getattr(item, key))
-            else:
-                for key, var in self.method_vars.items():
-                    var.set(key in (item.transports or ("udp",)))
-                self.dnssec_var.set(item.dnssec)
-                self.ad_var.set(item.require_ad)
-                self.fallback_var.set(item.udp_fallback)
+        if not tree.selection():
+            return
+        index = int(tree.selection()[0])
+        if index == self.editing[kind]:
+            return
+        try:
+            self.commit_form(kind)
+            self.load_row(kind, index)
+        except (ValueError, TypeError) as exc:
+            if self.editing[kind] is not None:
+                tree.selection_set(str(self.editing[kind]))
+            messagebox.showerror("Check settings", str(exc), parent=self)
+
+    def commit_form(self, kind, force=False):
+        if not force and self.form_values(kind) == self.baselines[kind]:
+            return
+        values = [var.get().strip() for var in self.variables[kind]]
+        if kind == "resolvers":
+            endpoints = {key: var.get().strip() for key, var in self.endpoint_vars.items()}
+            endpoints["tls_port"] = int(endpoints["tls_port"])
+            item = Resolver(values[0], values[1], values[2], port=int(values[3]), **endpoints)
+        else:
+            methods = tuple(key for key, var in self.method_vars.items() if var.get())
+            if not methods:
+                raise ValueError("Select at least one connection method for this domain.")
+            item = Check(values[0], values[1], values[2], values[3], tuple(value.strip() for value in values[4].split(",") if value.strip()),
+                         methods, self.dnssec_var.get(), self.ad_var.get(), self.fallback_var.get())
+        candidates = list(getattr(self, kind))
+        index = self.editing[kind]
+        if index is None:
+            index = next((i for i, value in enumerate(candidates) if value.name == item.name), len(candidates))
+        if index < len(candidates):
+            candidates[index] = item
+        else:
+            candidates.append(item)
+        Profile(tuple(candidates) if kind == "resolvers" else (Resolver("Validation", "127.0.0.1", tls_name="dns.example", https_url="https://dns.example/dns-query"),),
+                tuple(candidates) if kind == "checks" else (Check("Validation", "example.test"),)).validate()
+        setattr(self, kind, candidates)
+        self.editing[kind] = index
+        self.baselines[kind] = self.form_values(kind)
+
+    def new_row(self, kind):
+        try:
+            self.commit_form(kind)
+        except (ValueError, TypeError) as exc:
+            messagebox.showerror("Check settings", str(exc), parent=self)
+            return
+        defaults = ("", "", "", "53") if kind == "resolvers" else ("", "", "A", "NOERROR", "")
+        for var, value in zip(self.variables[kind], defaults):
+            var.set(value)
+        if kind == "resolvers":
+            for key, var in self.endpoint_vars.items():
+                var.set("853" if key == "tls_port" else "")
+        else:
+            for key, var in self.method_vars.items():
+                var.set(key == "udp")
+            for var in (self.dnssec_var, self.ad_var, self.fallback_var):
+                var.set(False)
+        self.editing[kind] = None
+        self.baselines[kind] = self.form_values(kind)
+        self.refresh()
 
     def add_row(self, kind):
-        values = [var.get().strip() for var in self.variables[kind]]
         try:
-            if kind == "resolvers":
-                endpoints = {key: var.get().strip() for key, var in self.endpoint_vars.items()}
-                endpoints["tls_port"] = int(endpoints["tls_port"])
-                item = Resolver(values[0], values[1], values[2], port=int(values[3]), **endpoints)
-            else:
-                methods = tuple(key for key, var in self.method_vars.items() if var.get())
-                if not methods:
-                    raise ValueError("Select at least one connection method for this domain.")
-                item = Check(values[0], values[1], values[2], values[3], tuple(value.strip() for value in values[4].split(",") if value.strip()),
-                             methods, self.dnssec_var.get(), self.ad_var.get(), self.fallback_var.get())
-            candidates = [value for value in getattr(self, kind) if value.name != item.name] + [item]
-            # Validate a complete temporary profile without requiring the other editor tab yet.
-            Profile(tuple(candidates) if kind == "resolvers" else (Resolver("Validation", "127.0.0.1", tls_name="dns.example", https_url="https://dns.example/dns-query"),),
-                    tuple(candidates) if kind == "checks" else (Check("Validation", "example.test"),)).validate()
-            setattr(self, kind, candidates)
+            self.commit_form(kind, force=True)
             self.refresh()
+            getattr(self, kind + "_tree").selection_set(str(self.editing[kind]))
         except (ValueError, TypeError) as exc:
             messagebox.showerror("Check settings", str(exc), parent=self)
 
@@ -179,10 +253,21 @@ class ProfileEditor(tk.Toplevel):
         tree = getattr(self, kind + "_tree")
         if tree.selection():
             del getattr(self, kind)[int(tree.selection()[0])]
+            self.editing[kind] = None
+            # Removed form contents must not be silently re-added by Apply.
+            defaults = ("", "", "", "53") if kind == "resolvers" else ("", "", "A", "NOERROR", "")
+            for var, value in zip(self.variables[kind], defaults):
+                var.set(value)
+            self.baselines[kind] = self.form_values(kind)
             self.refresh()
+            if getattr(self, kind):
+                self.load_row(kind, 0)
+                tree.selection_set("0")
 
     def save(self):
         try:
+            for kind in ("resolvers", "checks"):
+                self.commit_form(kind)
             options = {key: (float(var.get()) if key.endswith("_s") or key == "slow_ms" else int(var.get()))
                        for key, var in self.option_vars.items()}
             profile = replace(self.options, resolvers=tuple(self.resolvers), checks=tuple(self.checks), **options).validate()
@@ -272,10 +357,10 @@ class MonitorWindow(tk.Toplevel):
         self.dashboard.add(self.metrics_frame, weight=1)
         self.metrics_frame.columnconfigure(0, weight=1)
         self.metrics_frame.rowconfigure(0, weight=1)
-        columns = ("Resolver", "Domain / method", "Health", "Last result", "Latest ms", "DNSSEC", "Success %", "Timeout %", "Median ms", "P95 ms", "Probes", "IP address", "Site", "Family", "IQR ms")
+        columns = ("Resolver", "Domain / method", "Result", "DNSSEC DO", "Require AD", "UDP retry", "Latest ms", "Health", "Last result", "Success %", "Timeout %", "Median ms", "P95 ms", "Probes", "IP address", "Site", "Family", "IQR ms")
         self.table = ttk.Treeview(self.metrics_frame, columns=columns, show="headings", height=5)
         widths = {"Resolver": 135, "Domain / method": 235, "Health": 90, "Last result": 130,
-                  "DNSSEC": 110, "IP address": 200, "Site": 100, "Family": 80}
+                  "Result": 75, "DNSSEC DO": 105, "Require AD": 100, "UDP retry": 120, "IP address": 200, "Site": 100, "Family": 80}
         numeric = {"Latest ms", "Success %", "Timeout %", "Median ms", "P95 ms", "Probes", "IQR ms"}
         for col in columns:
             self.table.heading(col, text=col)
@@ -309,7 +394,19 @@ class MonitorWindow(tk.Toplevel):
                 self.inspector.insert("1.0", "No response selected.")
                 self.inspector.configure(state="disabled")
             figure = Figure(figsize=(10, 4), dpi=100, facecolor="#f4f6f8")
-            canvas = FigureCanvasTkAgg(figure, master=frame)
+            plot_parent = frame
+            if name in ("health", "comparison"):
+                scroller = tk.Canvas(frame, background="#f4f6f8", highlightthickness=0)
+                bar = ttk.Scrollbar(frame, orient="vertical", command=scroller.yview)
+                bar.pack(side="right", fill="y")
+                scroller.pack(side="left", fill="both", expand=True)
+                scroller.configure(yscrollcommand=bar.set)
+                setattr(self, name + "_scroll", scroller)
+                plot_parent = ttk.Frame(scroller)
+                plot_window = scroller.create_window((0, 0), window=plot_parent, anchor="nw")
+                plot_parent.bind("<Configure>", lambda event, target=scroller: target.configure(scrollregion=target.bbox("all")))
+                scroller.bind("<Configure>", lambda event, target=scroller, item=plot_window: target.itemconfigure(item, width=event.width))
+            canvas = FigureCanvasTkAgg(figure, master=plot_parent)
             canvas.get_tk_widget().pack(fill="both", expand=True)
             self.figures[name], self.canvases[name] = figure, canvas
             if name == "trends":
@@ -465,17 +562,18 @@ class MonitorWindow(tk.Toplevel):
             for item in self.table.get_children():
                 if item not in [row["row_id"] for row in rows]:
                     self.table.delete(item)
-            checks_by_key = {(target.name, check.name): check for target, check in self.monitor.jobs}
+            jobs_by_key = {(target.name, check.name): (target, check) for target, check in self.monitor.jobs}
             for index, row in enumerate(rows):
                 resolver, stats = row["resolver"], row["stats"]
                 latest = row["samples"][-1] if row["samples"] else None
-                check = checks_by_key[(resolver.name, row["channel"])]
-                dnssec = "Not requested"
-                if check.dnssec:
-                    dnssec = "Not checked" if latest is None else "No reply" if latest.latency_ms is None else "AD asserted" if latest.authenticated_data else "AD missing" if check.require_ad else "AD absent"
+                target, check = jobs_by_key[(resolver.name, row["channel"])]
+                outcomes = option_results(latest, check) if latest else {}
+                dnssec = outcomes.get("DNSSEC request (DO)", "Not checked" if check.dnssec else "Off")
+                ad = outcomes.get("Require AD", "Not checked" if check.require_ad else "Off")
+                retry = outcomes.get("UDP retry", "Not checked" if check.udp_fallback and latest is None and target.transport == "udp" else "N/A" if check.udp_fallback else "Off")
                 result = "No samples" if latest is None else latest.status + (" · failed" if not latest.healthy else "")
-                values = (resolver.name, row["channel"], STATE_LABEL[row["state"]], result,
-                          fmt(latest.latency_ms if latest else None, 2), dnssec,
+                values = (resolver.name, row["channel"], "Not checked" if latest is None else "Pass" if latest.healthy else "Fail",
+                          dnssec, ad, retry, fmt(latest.latency_ms if latest else None, 2), STATE_LABEL[row["state"]], result,
                           fmt(stats["availability_pct"]), fmt(stats["timeout_pct"]), fmt(stats["median_ms"]),
                           fmt(stats["p95_ms"]), stats["attempts"], resolver.address, resolver.site or "—", resolver.family, fmt(stats["iqr_ms"]))
                 tags = ("failed",) if latest and not latest.healthy else ()
@@ -519,87 +617,131 @@ class MonitorWindow(tk.Toplevel):
                 self.last_render = "empty"
         self.after(500, self.refresh)
 
+    def series_color(self, row, option="DNS check"):
+        keys = list(self.monitor.targets)
+        index = keys.index((row["resolver"].name, row["channel"]))*4 + ("DNS check", "DNSSEC request (DO)", "Require AD", "UDP retry").index(option)
+        return colorsys.hsv_to_rgb((.56 + index*.61803398875) % 1, .65, .68)
+
     def draw_charts(self, rows):
         all_count = len(rows)
         rows = rows[:12]
-        self.scope_note.set(f"Charts: {len(rows)} of {all_count} series · filter to focus" if all_count else "Configure domains and connection methods to begin.")
+        self.scope_note.set(f"Charts: {len(rows)} of {all_count} channels · filter to focus" if all_count else "Configure domains and connection methods to begin.")
         for name, figure in self.figures.items():
             figure.clear()
-            if name == "trends" and any(row["samples"] for row in rows):
+            if name == "health" and rows:
+                self.draw_health(figure, rows)
+            elif name == "comparison" and any(row["samples"] for row in rows):
+                self.draw_comparison(figure, rows)
+            elif name == "trends" and any(row["samples"] for row in rows):
                 self.draw_timeline(figure, rows)
-                self.canvases[name].draw_idle()
-                continue
-            axis = figure.add_subplot(111)
-            axis.set_facecolor("white")
-            axis.spines[["top", "right"]].set_visible(False)
-            if not any(row["samples"] for row in rows):
+            else:
+                axis = figure.add_subplot(111)
                 axis.text(.5, .5, "No measurements yet\nConfigure your internal resolvers and checks, then start monitoring.",
                           transform=axis.transAxes, ha="center", va="center", color="#526675")
                 axis.set_xticks([])
                 axis.set_yticks([])
-                self.canvases[name].draw_idle()
-                continue
-            if name == "comparison":
-                positions = list(range(len(rows)))
-                for offset, key, color, label in ((-.18, "median_ms", "#176a9b", "Median"), (.18, "p95_ms", "#83aac2", "P95")):
-                    axis.barh([value + offset for value in positions],
-                              [row["stats"][key] if row["stats"][key] is not None else math.nan for row in rows],
-                              height=.32, color=color, label=label)
-                axis.set_yticks(positions, [row["label"] for row in rows])
-                axis.invert_yaxis()
-                axis.set_xlim(left=0)
-                axis.set_xlabel("Healthy-check response time (ms)")
-                axis.set_title("Response comparison · sorted by failure rate, then median", loc="left", fontsize=11)
-                axis.grid(axis="x", color="#e0e6eb", linewidth=.6)
-                axis.set_axisbelow(True)
-                axis.legend(frameon=False, ncol=2, loc="lower right")
-                if all(row["stats"]["median_ms"] is None for row in rows):
-                    axis.text(.5, .5, "No healthy responses in this window", transform=axis.transAxes, ha="center")
-            elif name == "trends":
-                for index, row in enumerate(rows):
-                    samples = row["samples"][-240:]
-                    axis.plot([datetime.fromisoformat(sample.timestamp) for sample in samples],
-                              [sample.latency_ms if sample.healthy and sample.latency_ms is not None else math.nan for sample in samples],
-                              label=row["resolver"].name, color=COLORS[index % len(COLORS)], linewidth=1.3, marker=".", markersize=3)
-                values = [sample.latency_ms for row in rows for sample in row["samples"][-240:]
-                          if sample.healthy and sample.latency_ms is not None]
-                upper = max(1, max(values)*1.25) if values else self.profile.slow_ms
-                if self.profile.slow_ms <= upper:
-                    axis.axhline(self.profile.slow_ms, color="#af601a", linestyle="--", linewidth=1, label="Slow threshold")
-                else:
-                    axis.text(.99, .98, f"Slow threshold {self.profile.slow_ms:g} ms (above view)", transform=axis.transAxes, ha="right", va="top", fontsize=8)
-                axis.xaxis.set_major_formatter(mdates.ConciseDateFormatter(axis.xaxis.get_major_locator(), tz=timezone.utc))
-                axis.set_ylabel("Response time (ms)")
-                axis.set_xlabel("UTC · failed checks are gaps")
-                axis.set_ylim(0, upper)
-                axis.grid(axis="y", color="#e0e6eb", linewidth=.6)
-                axis.set_title("Recent probes · choose one check for like-for-like comparison", loc="left", fontsize=11)
-                axis.legend(frameon=False, fontsize=8, ncol=min(4, len(rows)+1))
-            else:
-                timestamps = sorted({sample.cycle_id or sample.timestamp for row in rows for sample in row["samples"]})[-60:]
-                matrix = []
-                for row in rows:
-                    buckets = {}
-                    for sample in row["samples"]:
-                        state = 3 if not sample.healthy else 2 if sample.latency_ms and sample.latency_ms > self.profile.slow_ms else 1
-                        stamp = sample.cycle_id or sample.timestamp
-                        buckets[stamp] = max(buckets.get(stamp, 0), state)
-                    matrix.append([buckets.get(timestamp, 0) for timestamp in timestamps])
-                axis.imshow(matrix, aspect="auto", interpolation="nearest", vmin=0, vmax=3,
-                            cmap=ListedColormap(["#dfe5e9", "#24806d", "#bd7a26", "#b44552"]))
-                if len(timestamps) <= 30 and len(rows) <= 12:
-                    for row_index, values in enumerate(matrix):
-                        for column, value in enumerate(values):
-                            axis.text(column, row_index, ("—", "H", "S", "F")[value], ha="center", va="center",
-                                      color="#172b3a" if value == 0 else "white", fontsize=7)
-                axis.set_yticks(range(len(rows)), [row["label"] for row in rows])
-                ticks = sorted(set((0, len(timestamps)//2, len(timestamps)-1)))
-                axis.set_xticks(ticks, [timestamps[index][11:19] for index in ticks])
-                axis.set_xlabel("UTC cycle start · actual sampled cycles; gaps are not filled")
-                axis.legend(handles=[Patch(color=color, label=label) for color, label in (("#24806d", "Healthy"), ("#bd7a26", "Slow"), ("#b44552", "Failed"), ("#e2e7ec", "No sample"))], loc="upper right", frameon=True, fontsize=8, ncol=4)
-                axis.set_title("Recent outcomes · H healthy / S slow / F failed / — no sample · export samples for the full table", loc="left", fontsize=9)
-            figure.tight_layout(pad=1.8)
             self.canvases[name].draw_idle()
+
+    def outcome_names(self, row):
+        target, check = next((target, check) for target, check in self.monitor.jobs if target.name == row["resolver"].name and check.name == row["channel"])
+        names = ["DNS check"]
+        if check.dnssec:
+            names.append("DNSSEC request (DO)")
+        if check.require_ad:
+            names.append("Require AD")
+        if target.transport == "udp" and check.udp_fallback:
+            names.append("UDP retry")
+        return check, names
+
+    def draw_comparison(self, figure, rows):
+        tests = [(row, check, option) for row in rows for check, names in [self.outcome_names(row)] for option in names]
+        figure.set_size_inches(max(8, self.comparison_scroll.winfo_width()/figure.dpi), max(4, .28*(len(rows)+len(tests))+2.2))
+        self.canvases["comparison"].get_tk_widget().configure(height=int(figure.get_figheight()*figure.dpi))
+        axis, outcomes = figure.subplots(2, 1, gridspec_kw={"height_ratios": (max(2, len(rows)), max(2, len(tests)))})
+        positions = list(range(len(rows)))
+        colors = [self.series_color(row) for row in rows]
+        for offset, key, alpha in ((-.18, "median_ms", 1), (.18, "p95_ms", .4)):
+            axis.barh([value+offset for value in positions],
+                      [row["stats"][key] if row["stats"][key] is not None else math.nan for row in rows],
+                      height=.32, color=colors, alpha=alpha)
+        for index, row in enumerate(rows):
+            if row["stats"]["median_ms"] is None:
+                axis.text(.02, index, "No passing replies", transform=axis.get_yaxis_transform(), va="center", fontsize=8)
+        labels = []
+        for index, (row, check, option) in enumerate(tests):
+            labels.append(f"{row['label']} · {option}")
+            values = [("Pass" if sample.healthy else "Fail") if option == "DNS check" else option_results(sample, check)[option] for sample in row["samples"]]
+            if values:
+                passed = values.count("Pass")*100/len(values)
+                failed = values.count("Fail")*100/len(values)
+                untested = values.count("Not exercised")*100/len(values)
+                color = self.series_color(row, option)
+                outcomes.barh(index, passed, color=color, height=.65)
+                outcomes.barh(index, failed, left=passed, color=(*color, .2), edgecolor="#a32e40", hatch="///", height=.65)
+                outcomes.barh(index, untested, left=passed+failed, color="#c9d5e0", height=.65)
+                text = f"{passed:.0f}% pass / {failed:.0f}% fail" + (f" / {untested:.0f}% not exercised" if untested else "")
+                outcomes.text(50, index, text, ha="center", va="center", fontsize=8,
+                              bbox={"facecolor": "white", "alpha": .9, "edgecolor": "none", "pad": 1})
+            else:
+                outcomes.text(50, index, "Not checked", ha="center", va="center", fontsize=8)
+        self.comparison_outcome_labels = labels
+        axis.set_yticks(positions, [row["label"] for row in rows], fontsize=8)
+        outcomes.set_yticks(range(len(labels)), labels, fontsize=8)
+        axis.set_ylim(len(rows)-.5, -.5)
+        outcomes.set_ylim(len(labels)-.5, -.5)
+        axis.set_xlim(left=0)
+        outcomes.set_xlim(0, 100)
+        axis.set_xlabel("Passing-check response time (ms)", fontsize=8)
+        outcomes.set_xlabel("Completed probes (%) · DNSSEC DO success is not signature validation", fontsize=8)
+        axis.set_title("Response time · stable color for each server/domain/method", loc="left", fontsize=10)
+        outcomes.set_title("Individual tests · pass / fail / not exercised", loc="left", fontsize=10)
+        axis.legend(handles=[Patch(color="#455f72", label="Median"), Patch(color="#455f72", alpha=.4, label="P95")], fontsize=8, frameon=False)
+        figure.legend(handles=[Patch(facecolor="white", edgecolor="#a32e40", hatch="///", label="Failed"), Patch(color="#c9d5e0", label="Not exercised")],
+                      loc="lower center", bbox_to_anchor=(.5, .005), fontsize=8, frameon=False)
+        for target in (axis, outcomes):
+            target.grid(axis="x", color="#e0e6eb", linewidth=.6)
+            target.set_axisbelow(True)
+            target.spines[["top", "right"]].set_visible(False)
+        figure.tight_layout(pad=1.8, rect=(0, .05, 1, .96))
+
+    def draw_health(self, figure, rows):
+        timestamps = sorted({sample.cycle_id or sample.timestamp for row in rows for sample in row["samples"]})[-60:]
+        timestamps = timestamps or [""]
+        matrix, labels = [], []
+        for row in rows:
+            check, names = self.outcome_names(row)
+            for option in names:
+                buckets = {}
+                for sample in row["samples"]:
+                    if option == "DNS check":
+                        state = 3 if not sample.healthy else 2 if sample.latency_ms is not None and sample.latency_ms > self.profile.slow_ms else 1
+                    else:
+                        result = option_results(sample, check).get(option, "Not exercised")
+                        state = {"Pass": 1, "Fail": 3, "Not exercised": 4}[result]
+                    stamp = sample.cycle_id or sample.timestamp
+                    buckets[stamp] = max(buckets.get(stamp, 0), state)
+                matrix.append([buckets.get(timestamp, 0) for timestamp in timestamps])
+                labels.append(f"{row['label']} · {option}")
+        self.health_labels = labels
+        self.health_matrix = matrix
+        figure.set_size_inches(max(8, self.health_scroll.winfo_width()/figure.dpi), max(4, .29*len(labels)+1.5))
+        self.canvases["health"].get_tk_widget().configure(height=int(figure.get_figheight()*figure.dpi))
+        axis = figure.add_subplot(111)
+        axis.imshow(matrix, aspect="auto", interpolation="nearest", vmin=0, vmax=4,
+                    cmap=ListedColormap(["#dfe5e9", "#24806d", "#bd7a26", "#b44552", "#c9d5e0"]))
+        if len(timestamps) <= 30:
+            for row_index, values in enumerate(matrix):
+                for column, value in enumerate(values):
+                    axis.text(column, row_index, ("—", "P", "S", "F", "N")[value], ha="center", va="center",
+                              color="#172b3a" if value in (0, 4) else "white", fontsize=7)
+        axis.set_yticks(range(len(labels)), labels, fontsize=8)
+        ticks = sorted(set((0, len(timestamps)//2, len(timestamps)-1)))
+        axis.set_xticks(ticks, [timestamps[index][11:19] if timestamps[index] else "Not checked" for index in ticks])
+        axis.set_xlabel("UTC cycle start · DNSSEC request success is not signature-chain validation", fontsize=8)
+        axis.set_title("Individual test outcomes · P pass / S slow / F fail / N not exercised / — no sample", loc="left", fontsize=9)
+        figure.legend(handles=[Patch(color=color, label=label) for color, label in (("#24806d", "Pass"), ("#bd7a26", "Slow"), ("#b44552", "Fail"), ("#c9d5e0", "Not exercised"), ("#dfe5e9", "No sample"))],
+                      loc="lower center", bbox_to_anchor=(.5, .005), frameon=False, fontsize=7, ncol=5)
+        figure.tight_layout(pad=1.8, rect=(0, .07, 1, .97))
 
     def draw_timeline(self, figure, rows):
         grid = figure.add_gridspec(2, 1, height_ratios=(4, 1.2), hspace=.12)
@@ -626,7 +768,7 @@ class MonitorWindow(tk.Toplevel):
                 if sample.latency_ms is not None:
                     latencies.append(sample.latency_ms)
                 previous = stamp
-            line, = axis.plot(xs, ys, color=COLORS[index % len(COLORS)], label=row["label"],
+            line, = axis.plot(xs, ys, color=self.series_color(row), label=row["label"],
                               marker=".", markersize=4, linewidth=1.2, picker=5)
             self.point_sources[line] = sources
             errors = [sample for sample in samples if not sample.healthy and sample.latency_ms is not None]
@@ -703,6 +845,8 @@ class MonitorWindow(tk.Toplevel):
     def help(self):
         detail = self.runner.error if self.runner and self.runner.error else ""
         messagebox.showinfo("Measurement guide", "Probes run from this computer, using only your configured resolver IPs and DNS names. Site labels identify resolvers, not remote probe locations.\n\n"
+            "Apply settings commits edited row fields and checkboxes, including edits not added with Add / update. Use Save profile to retain settings in a file; Load profile restores them. New starts another resolver or check.\n\n"
+            "DNSSEC DO Pass means a DNSSEC request received a complete reply, not that signatures were validated. Require AD separately checks the resolver assertion. UDP retry is Not exercised until a truncated reply triggers fallback; it is N/A for other methods. Comparison colors identify tests; hatched bars are failures. Health history includes separate rows for these options.\n\n"
             "Test status stays visible above every chart. Each row is one resolver/domain/method, with its latest DNS result, latency and DNSSEC AD assertion alongside separate rolling metrics. All checks are shown by default. Double-click a row or press Enter to inspect that test. DNSSEC AD is a resolver assertion, not local signature validation.\n\n"
             "Success % = healthy completed probes / all completed probes in the rolling window. This is sampled availability, not wall-clock uptime. Expected NXDOMAIN can be healthy. Allowed address checks detect unexpected answers.\n\n"
             "Timeline plots timed DNS replies, including failed-check replies marked x. Missing replies and collection gaps stay gaps; the lower strip includes the last 240 completed probes per visible series. Diamonds mark changed answer sets. Select points or timestamped Responses rows for exact results. Responses shows the latest 500 filtered samples; CSV exports the full filtered window; reports cover all retained channels.\n\n"
