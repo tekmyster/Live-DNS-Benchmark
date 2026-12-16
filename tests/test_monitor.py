@@ -333,3 +333,15 @@ def test_option_outcomes_distinguish_request_ad_and_retry():
     tcp = replace(reply, requested_transport="tcp", transport="tcp")
     assert "UDP retry" not in option_results(tcp, check)
     assert option_results(reply, Check("Plain", "plain.corp.example")) == {}
+
+
+def test_failure_reasons_distinguish_rcode_ad_and_failed_retry():
+    from dns_benchmark.monitor import failure_reason
+    check = Check("App", "app.corp.example", dnssec=True, require_ad=True, udp_fallback=True)
+    failed = replace(sample(False), status="REFUSED", latency_ms=5, detail="")
+    assert failure_reason(failed, check) == "Expected NOERROR; received REFUSED."
+    missing_ad = replace(failed, status="NOERROR", dnssec_requested=True, authenticated_data=False)
+    assert "did not assert authenticated data" in failure_reason(missing_ad, check, "Require AD")
+    retry = replace(failed, status="TIMEOUT", latency_ms=None, requested_transport="udp", transport="tcp-fallback", detail="Timed out")
+    assert failure_reason(retry, check, "UDP retry") == "TCP retry failed: Timed out"
+    assert failure_reason(replace(missing_ad, healthy=True), check) == ""
