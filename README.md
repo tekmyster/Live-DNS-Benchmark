@@ -1,5 +1,121 @@
 # Live DNS Benchmark
 
+Python DNS response monitoring for corporate IPv4 and IPv6 resolvers. The new
+**DNS Monitor** provides a PingPlotter-style DNS timeline, response inspection,
+health history and independent comparisons for each domain and connection method.
+The original comparison CLI and GUI remain available below.
+
+## Corporate DNS Monitor
+
+Requires Python 3.10+ and Tkinter for the desktop interface:
+
+```powershell
+python -m pip install -e ".[gui,excel,encrypted]"
+dns-benchmark-monitor-gui
+```
+
+You can also run `python -m dns_benchmark.monitor_gui`, or open **Fleet monitor**
+from the original desktop interface. Nothing is probed until you configure a
+profile and press **Start**. No system DNS, firewall or credentials are changed.
+
+**Configure** a named resolver with its literal IPv4/IPv6 address and site, then
+add named domain checks. Each domain has checkboxes for **UDP**, **TCP**,
+**DoT / TLS** and **DoH / HTTPS**. Selecting several creates separate histories
+and statistics for each resolver/domain/method combination. A/AAAA is a record
+choice independent of the resolver's IP family: an IPv6 resolver can answer A.
+Other choices include SRV, PTR, CAA, DNSKEY, DS and RRSIG.
+
+DoT requires a certificate hostname and TLS port (default 853). DoH requires an
+HTTPS endpoint URL. Each encrypted connection goes directly to the selected
+resolver IP while validating the endpoint hostname and certificate. An optional
+CA PEM bundle supports corporate trust; use an absolute file path. DoH ignores
+environment proxy settings to preserve the selected resolver as the measured
+endpoint. Install the `encrypted` extra for DoH; certificate verification cannot
+be disabled. Connections are fresh per probe, so encrypted timings include the
+connection handshake, excluding local CA-context preparation. The DoH bootstrap
+adapter is isolated and its dnspython dependency is bounded to supported APIs.
+
+**DNSSEC** is a separate checkbox applying to the selected transports. It sets
+the DNSSEC OK (DO) request bit. **Require AD** additionally requires the resolver
+to assert authenticated data. This monitors the resolver's assertion; the app
+**does not independently validate a DNSSEC chain**. Configure a known signed
+name to require AD, and optionally a deliberately bogus name with expected
+SERVFAIL as a separate control. A successful SERVFAIL control alone does not
+prove DNSSEC validation. DNSSEC does not encrypt DNS traffic.
+
+UDP is strict by default: a truncated reply is reported as TRUNCATED. The optional
+UDP fallback checkbox allows TCP retry within the remaining query timeout and
+records the actual transport as `tcp-fallback`. Use a separate TCP checkbox for
+an independent TCP measurement.
+
+Save/load profiles through the desktop interface. `examples/corporate-monitor.json`
+uses documentation-only addresses and names; replace them with your authorized
+corporate targets before running it. Profiles can include allowed A/AAAA address
+sets, expected NXDOMAIN or SERVFAIL responses, polling and timeout values, slow
+thresholds, and failure/recovery debounce counts.
+
+### Read the dashboard
+
+- **Timeline** plots actual probe start times in UTC and DNS response time in ms.
+  Missing responses and collection gaps break the line. A response status strip,
+  timed failure crosses and answer-change markers expose problems behind averages.
+  Click a point or select a response to inspect its exact answer, status, method
+  and DNSSEC flags.
+- **Resolvers** compares healthy-response median/P95 and shows success %, timeout %,
+  spread (IQR), probe count and current health per method. Domain/method, resolver,
+  IP-family and rolling-window filters apply to tables and charts.
+- **Health history** shows completed probe cycles, including slow, failed and
+  unmeasured cells. **Events** records down/recovery and answer-set changes.
+  **Conclusions** produces an exportable report with measurement caveats.
+
+Latency statistics include healthy responses only; failures still count toward
+sample success and timeout percentages. These are sampled DNS results, not
+continuous uptime or ICMP packet loss. Expected negative responses can be healthy.
+Answer changes are informational. Old data becomes Stale; unmeasured checks are
+Not checked. Repeated queries may use resolver/upstream caches and do not establish
+cold-cache performance. The interval is a wait after each completed cycle.
+
+Each resolver/check/method keeps a bounded sample window (default 720), with a
+200,000-sample total configuration limit. Charts show at most 12 series at once (the timeline keeps the latest 240 probes per series);
+use filters to focus. The response table shows the latest 500 filtered samples,
+and events retain 1,000 entries in memory. CSV exports include all retained samples
+in the selected time window, not just visible chart series; absent timings are
+blank. Reports cover all retained channels; events persist in the optional history database.
+
+Optionally select a local SQLite **History database**. Completed samples, events
+and profile metadata are persisted, with age-based retention (default 30 days).
+Matching profiles can restore bounded history after restart; health starts as
+Not checked until fresh probes arrive. Retention deletes old rows during polling;
+it is not a physical database size limit. Keep real corporate profiles and history
+outside the public source repository.
+
+### Foreground/headless monitoring
+
+```powershell
+dns-benchmark-monitor --profile corporate.json --database history.sqlite3 --rounds 20 --csv samples.csv --report report.txt
+python -m dns_benchmark.monitor_cli --profile corporate.json --json-events --fail-on-unhealthy
+```
+
+`--rounds 0` (default) runs until Ctrl+C. JSON events stream state and answer
+changes to stdout for integration. `--fail-on-unhealthy` exits 2 if a latest
+completed channel failed; setup/storage errors exit 1. Monitoring runs in the
+foreground: OS service installation, external notifications and remote probes
+are not implemented.
+
+The visualization direction draws on [GRC DNS Benchmark](https://www.grc.com/dns/benchmark.htm)
+comparison concepts while prioritizing corporate response history. This is not
+feature parity: authoritative cold-cache testing, independent DNSSEC validation,
+DNS-over-QUIC and DNS-over-HTTP/3 are not implemented.
+
+Validation uses loopback UDP/TCP/DoT/DoH responders, including IPv4 and IPv6,
+certificate checks, injected proxy settings, persistence and withdrawn Tk windows.
+No production corporate deployment has been tested. Full-window rendered visual
+inspection remains incomplete because the Windows screenshot helper failed;
+passing GUI behavior tests does not establish visual or keyboard-accessibility
+approval. Linux/macOS appearance and frozen builds remain unverified.
+
+## Original comparison tools
+
 Compare DNS resolvers over repeated queries. The CLI reports response time and reliability,
 and exports measurements for later analysis. The Tkinter desktop interface uses the
 same query engine and supports live charts, failure statistics, and Excel export.
@@ -37,7 +153,7 @@ python "CLI/live_dns_benchmark CLI.py" --help
 - Repeat `--domain` and `--server` to compare multiple names and resolvers.
 - If no resolver is supplied, use the system's configured DNS servers.
 - With no explicit domain input, read `servers.ls` in the current working directory,
-  falling back to `google.com` if that list is missing or empty. An explicit `-d`
+  and require explicit domain input if that list is missing or empty. An explicit `-d`
   takes precedence over that default file. Explicit `-f` and `-d` inputs combine.
 - List files support blank lines, `#` comments, and duplicate removal. Resolver
   addresses must be IPv4 or IPv6 literals. Enter DNS names without URL schemes or paths.
@@ -120,7 +236,7 @@ therefore remain unverified; passing behavior tests does not establish visual ap
   polling and custom MIB behavior have **not** been repaired or validated. Modern
   `pysnmp` releases do not provide its `asyncore` transport. The default dependency
   sets intentionally do not install this old integration.
-- Continuous runs retain samples in memory for full-run statistics and exports.
+- The legacy comparison GUI retains samples in memory for full-run statistics and exports.
   Use finite runs for long comparisons.
 - Exporting a large snapshot can briefly occupy the UI thread.
 - Linux/macOS GUI appearance and frozen executable builds have not been verified.
@@ -128,7 +244,7 @@ therefore remain unverified; passing behavior tests does not establish visual ap
 ## Development
 
 ```powershell
-python -m pip install -e ".[test]"
+python -m pip install -e ".[test,gui,encrypted]"
 python -m pytest -q
 ```
 

@@ -1,0 +1,103 @@
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import math
+import pytest
+
+tk = pytest.importorskip("tkinter")
+pytest.importorskip("matplotlib")
+
+from dns_benchmark.monitor import Check, Monitor, Observation, Profile, Resolver
+from dns_benchmark.monitor_gui import MonitorWindow, ProfileEditor
+
+
+@pytest.fixture
+def window():
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"No desktop display: {exc}")
+    root.withdraw()
+    profile = Profile((Resolver("HQ4", "192.0.2.53", "HQ"), Resolver("HQ6", "2001:db8::53", "HQ")),
+                      (Check("Application", "app.corp.example"),))
+    app = MonitorWindow(root, profile)
+    app.withdraw()
+    yield app
+    if app.runner and app.runner.running:
+        app.runner.stop()
+        app.runner.thread.join(timeout=3)
+    root.destroy()
+
+
+def observations(app):
+    for resolver in app.profile.resolvers:
+        for index, healthy in enumerate((True, False, True)):
+            timestamp = (datetime.now(timezone.utc)-timedelta(seconds=(3-index)*5)).isoformat()
+            app.monitor.record(Observation(timestamp, resolver.name, resolver.address, resolver.site,
+                               resolver.family, "Application", "app.corp.example", "A", "udp",
+                               "NOERROR" if healthy else "TIMEOUT", 5+index if healthy else None,
+                               healthy, ("192.0.2.80",) if healthy else (), ""))
+    app.last_render = None
+    app.refresh()
+    app.update_idletasks()
+
+
+def test_dashboard_family_filter_table_and_all_chart_views(window):
+    observations(window)
+    assert len(window.table.get_children()) == 2
+    assert "probes in window" in window.summary.get()
+    ipv6_row = next(key for key in window.table.get_children() if window.table.item(key, "values")[0] == "HQ6")
+    assert window.table.item(ipv6_row, "values")[4] == "IPv6"
+    assert len(window.figures["comparison"].axes[0].patches) == 4
+    assert window.figures["health"].axes[0].images
+    points = list(window.figures["trends"].axes[0].lines[0].get_ydata())
+    assert points[0] == 5 and math.isnan(points[1]) and points[2] == 7
+    window.family_var.set("IPv6")
+    window.filter_changed()
+    window.refresh()
+    assert len(window.table.get_children()) == 1
+    assert window.table.item(window.table.get_children()[0], "values")[0] == "HQ6"
+
+
+def test_profile_editor_adds_ipv6_resolver_and_aaaa_check(window):
+    editor = ProfileEditor(window, None, window.apply_profile)
+    editor.withdraw()
+    for var, value in zip(editor.variables["resolvers"], ("HQ6", "2001:db8::53", "HQ", "53")):
+        var.set(value)
+    editor.add_row("resolvers")
+    for var, value in zip(editor.variables["checks"], ("IPv6 app", "app.corp.example", "AAAA", "NOERROR", "2001:db8::80")):
+        var.set(value)
+    editor.method_vars["tcp"].set(True)
+    editor.dnssec_var.set(True)
+    editor.add_row("checks")
+    editor.save()
+    assert window.profile.resolvers[0].family == "IPv6"
+    assert window.profile.checks[0].allowed_answers == ("2001:db8::80",)
+    assert window.profile.checks[0].transports == ("udp", "tcp")
+    assert set(window.monitor.check_labels) == {"IPv6 app [UDP + DNSSEC]", "IPv6 app [TCP + DNSSEC]"}
+
+
+def test_no_profile_has_no_implicit_probes(window):
+    empty = MonitorWindow(window)
+    empty.withdraw()
+    assert empty.monitor is None and empty.runner is None
+    assert str(empty.start_button["state"]) == "disabled"
+    empty.destroy()
+
+
+def test_response_inspection_and_filtered_csv(window, tmp_path, monkeypatch):
+    import csv
+    from types import SimpleNamespace
+    from dns_benchmark import monitor_gui
+    observations(window)
+    line, samples = next((line, samples) for line, samples in window.point_sources.items() if samples and samples[0].resolver == "HQ6")
+    window.pick_sample(SimpleNamespace(artist=line, ind=[1]))
+    text = window.inspector.get("1.0", "end")
+    assert "HQ6" in text and "TIMEOUT" in text and "2001:db8::53" in text
+    window.family_var.set("IPv6")
+    path = tmp_path/"filtered.csv"
+    monkeypatch.setattr(monitor_gui.filedialog, "asksaveasfilename", lambda **kwargs: str(path))
+    window.export_csv()
+    with path.open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 3 and {row["family"] for row in rows} == {"IPv6"}
+    assert rows[1]["latency_ms"] == ""

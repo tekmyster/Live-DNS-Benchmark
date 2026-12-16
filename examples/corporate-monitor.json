@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "resolvers": [
+    {
+      "name": "HQ DNS IPv4",
+      "address": "192.0.2.53",
+      "site": "HQ",
+      "transport": "udp",
+      "port": 53
+    },
+    {
+      "name": "HQ DNS IPv6",
+      "address": "2001:db8::53",
+      "site": "HQ",
+      "transport": "udp",
+      "port": 53
+    }
+  ],
+  "checks": [
+    {
+      "name": "Application IPv4",
+      "domain": "app.corp.example",
+      "record_type": "A",
+      "expected_status": "NOERROR",
+      "allowed_answers": [
+        "192.0.2.80"
+      ],
+      "transports": [
+        "udp",
+        "tcp"
+      ],
+      "dnssec": false,
+      "require_ad": false,
+      "udp_fallback": false
+    },
+    {
+      "name": "Application IPv6",
+      "domain": "app.corp.example",
+      "record_type": "AAAA",
+      "expected_status": "NOERROR",
+      "allowed_answers": [
+        "2001:db8::80"
+      ],
+      "transports": [
+        "udp",
+        "tcp"
+      ],
+      "dnssec": false,
+      "require_ad": false,
+      "udp_fallback": false
+    },
+    {
+      "name": "Directory service",
+      "domain": "_ldap._tcp.corp.example",
+      "record_type": "SRV",
+      "expected_status": "NOERROR",
+      "transports": [
+        "udp",
+        "tcp"
+      ],
+      "dnssec": false,
+      "require_ad": false,
+      "udp_fallback": false
+    },
+    {
+      "name": "Negative response",
+      "domain": "known-absent.corp.example",
+      "record_type": "A",
+      "expected_status": "NXDOMAIN",
+      "transports": [
+        "udp",
+        "tcp"
+      ],
+      "dnssec": false,
+      "require_ad": false,
+      "udp_fallback": false
+    }
+  ],
+  "monitor": {
+    "interval_s": 5,
+    "timeout_s": 2,
+    "slow_ms": 100,
+    "fail_after": 3,
+    "recover_after": 2,
+    "history_samples": 720,
+    "workers": 8,
+    "retention_days": 30
+  }
+}

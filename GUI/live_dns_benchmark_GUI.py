@@ -66,7 +66,7 @@ export_error = None
 # Constants
 ##############################################
 HISTORY_LEN = 20
-DEFAULT_DOMAIN = "google.com"  # fallback for servers.ls if empty
+DEFAULT_DOMAIN = ""  # Corporate names are explicitly configured.
 DEFAULT_FQDN_FILE = "servers.ls"
 DEFAULT_DNS_FILE = "dns.ls"
 LIVE_EXCEL_FILE = "dns_benchmark_live.xlsx"
@@ -123,7 +123,7 @@ def read_dns_list(file_path):
         print(f"File {abs_path} not found. Using system DNS servers.")
         dns_servers = get_system_dns_servers()
         if not dns_servers:
-            dns_servers = ["8.8.8.8", "8.8.4.4"]
+            dns_servers = []
         with open(file_path, "w") as f:
             for server in dns_servers:
                 f.write(server + "\n")
@@ -134,7 +134,7 @@ def read_dns_list(file_path):
         print(f"File {abs_path} is empty. Using system DNS servers.")
         dns_servers = get_system_dns_servers()
         if not dns_servers:
-            dns_servers = ["8.8.8.8", "8.8.4.4"]
+            dns_servers = []
         with open(file_path, "w") as f:
             for server in dns_servers:
                 f.write(server + "\n")
@@ -250,6 +250,7 @@ class DNSBenchmarkGUI(tk.Tk):
         header.pack(fill=tk.X)
         ttk.Label(header, text="DNS Benchmark", font=("Segoe UI", 20, "bold")).pack(side=tk.LEFT)
         ttk.Button(header, text="About measurements", command=self.show_measurement_help).pack(side=tk.RIGHT)
+        ttk.Button(header, text="Fleet monitor", command=self.open_fleet_monitor).pack(side=tk.RIGHT, padx=8)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.sparkline_images = {}
         self.create_widgets()
@@ -257,6 +258,18 @@ class DNSBenchmarkGUI(tk.Tk):
         self.graph_window = None
         print("Current working directory:", os.getcwd())
         self.after(1000, self.update_gui)
+
+    def open_fleet_monitor(self):
+        window = getattr(self, "fleet_window", None)
+        if window is not None and window.winfo_exists():
+            window.lift()
+            return
+        from dns_benchmark.monitor_gui import MonitorWindow
+        self.fleet_window = MonitorWindow(self)
+
+    def fleet_is_running(self):
+        window = getattr(self, "fleet_window", None)
+        return bool(window is not None and window.winfo_exists() and window.runner and window.runner.running)
 
     def update_interval(self, *args):
         global current_interval
@@ -310,7 +323,7 @@ class DNSBenchmarkGUI(tk.Tk):
         else:
             dns_servers = get_system_dns_servers()
             if not dns_servers:
-                dns_servers = ["8.8.8.8", "8.8.4.4"]
+                dns_servers = []
             self.dns_text.insert(tk.END, "\n".join(dns_servers))
         self.save_dns_button = ttk.Button(dns_frame, text="Save resolvers", command=self.save_dns)
         self.save_dns_button.pack(pady=2)
@@ -509,7 +522,7 @@ class DNSBenchmarkGUI(tk.Tk):
                                 tags=("even",) if index % 2 == 0 else ())
         alive = self.benchmark_thread is not None and self.benchmark_thread.is_alive()
         if self.is_closing:
-            if not alive:
+            if not alive and not self.fleet_is_running():
                 self.destroy()
                 return
         elif alive:
@@ -603,7 +616,9 @@ class DNSBenchmarkGUI(tk.Tk):
                 messagebox.showerror("Excel Error", str(e))
 
     def on_close(self):
-        if self.benchmark_thread and self.benchmark_thread.is_alive():
+        if (self.benchmark_thread and self.benchmark_thread.is_alive()) or self.fleet_is_running():
+            if self.fleet_is_running():
+                self.fleet_window.runner.stop()
             self.is_closing = True
             self.stop_benchmark()
             self.status_var.set("Finishing the current round before closing…")
