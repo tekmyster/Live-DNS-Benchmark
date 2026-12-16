@@ -184,7 +184,7 @@ def _direct_https(message, resolver, timeout_s, context):
 
     dnspython's public session API does not apply bootstrap_address to a supplied
     HTTPX session. Isolate its bootstrap transport adapter here, cover it with real
-    wire/proxy tests, and bound the supported encrypted extra to tested 2.8/2.9 APIs.
+    wire/proxy tests, and bound the supported encrypted extra to tested 2.8 APIs.
     """
     import httpx
     transport = dns.query._HTTPTransport(verify=context, bootstrap_address=resolver.address,
@@ -580,8 +580,13 @@ class Runner:
         def run():
             store = None
             try:
-                if any(resolver.transport == "https" for resolver, _ in self.monitor.jobs) and not dns.query.have_doh:
-                    raise ValueError("DoH support is missing. Install the project's encrypted dependency extra before monitoring HTTPS.")
+                if any(resolver.transport == "https" for resolver, _ in self.monitor.jobs):
+                    try:
+                        import httpx
+                        if not dns.query.have_doh or not hasattr(dns.query, "_HTTPTransport"):
+                            raise ImportError
+                    except ImportError:
+                        raise ValueError("DoH support is missing or incompatible. Install the project's encrypted dependency extra before monitoring HTTPS.")
                 if self.database:
                     store = HistoryStore(self.database, self.monitor.profile.retention_days, self.monitor.profile)
                 count = 0
