@@ -48,7 +48,12 @@ UDP fallback checkbox allows TCP retry within the remaining query timeout and
 records the actual transport as `tcp-fallback`. Use a separate TCP checkbox for
 an independent TCP measurement.
 
-Save/load profiles through the desktop interface. `examples/corporate-monitor.json`
+In Configure, **Apply settings** commits your current fields and checkbox edits;
+**Add / update** is optional before applying. Existing selections are restored
+when settings reopen, and switching rows preserves pending edits. **New** creates
+another resolver/check. Use **Save profile** to write the applied settings to disk
+and **Load profile** to restore them after restarting. All connection methods,
+DNSSEC, required AD and UDP retry selections are included in that file. `examples/corporate-monitor.json`
 uses documentation-only addresses and names; replace them with your authorized
 corporate targets before running it. Profiles can include allowed A/AAAA address
 sets, expected NXDOMAIN or SERVFAIL responses, polling and timeout values, slow
@@ -58,7 +63,8 @@ thresholds, and failure/recovery debounce counts.
 
 The **Test status** table stays visible above every chart. All configured tests
 are shown by default, with one row per resolver/domain/method. It shows the latest
-DNS result and latency, DNSSEC AD assertion, success and timeout rates, and rolling
+DNS result and latency, separate DNSSEC DO / required AD / UDP retry outcomes,
+success and timeout rates, and rolling
 latency statistics. Unmeasured tests show no samples and blank timings. Use the
 scrollbars for additional tests/columns, or drag the divider to resize the table.
 Double-click a row or press Enter to inspect that test's latest response.
@@ -68,11 +74,20 @@ Double-click a row or press Enter to inspect that test's latest response.
   timed failure crosses and answer-change markers expose problems behind averages.
   Click a point or select a response to inspect its exact answer, status, method
   and DNSSEC flags.
-- **Comparison** compares healthy-response median/P95; the status table shows success %, timeout %,
+- **Comparison** gives each resolver/domain/method a stable distinct color for
+  median/P95 bars. Separate colored pass/fail percentage bars cover each DNS
+  check and enabled DNSSEC DO, required AD and UDP retry test; scroll vertically
+  for all bars. Not-exercised retries are neutral. Red hatching marks
+  failures, so an all-timeout test remains visible. Colors stay consistent with
+  the timeline when filters or sorting change. The status table shows success %, timeout %,
   spread (IQR), probe count and current health per method. Domain/method, resolver,
   IP-family and rolling-window filters apply to tables and charts.
-- **Health history** shows completed probe cycles, including slow, failed and
-  unmeasured cells. **Events** records down/recovery and answer-set changes.
+- **Health history** shows completed probe cycles, with separate rows for each
+  DNS check and its enabled DNSSEC request, required AD and UDP retry outcomes.
+  Pass, slow, fail, not exercised and unmeasured have distinct states; scroll
+  vertically to see every option for the displayed channels. A DO request passing
+  means it received a complete DNS reply, not that signatures were validated.
+  UDP retry is **Not exercised** unless truncation actually triggered fallback. **Events** records down/recovery and answer-set changes.
   **Conclusions** produces an exportable report with measurement caveats.
 
 Latency statistics include healthy responses only; failures still count toward

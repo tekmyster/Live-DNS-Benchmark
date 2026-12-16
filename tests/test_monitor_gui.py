@@ -128,12 +128,12 @@ def test_all_method_status_rows_stay_visible_and_update_independently(window):
     udp = rows["Signed app [UDP + DNSSEC]"]
     tcp = rows["Signed app [TCP + DNSSEC]"]
     tls = rows["Signed app [TLS + DNSSEC]"]
-    assert window.table.set(udp, "DNSSEC") == "AD asserted"
+    assert window.table.set(udp, "Require AD") == "Pass"
     assert window.table.set(udp, "Success %") == "100.0"
     assert window.table.set(tcp, "Last result") == "TIMEOUT · failed"
     assert window.table.set(tcp, "Latest ms") == "—"
     assert window.table.set(tcp, "Timeout %") == "100.0"
-    assert window.table.set(tls, "DNSSEC") == "AD missing"
+    assert window.table.set(tls, "Require AD") == "Fail"
     assert window.table.set(tls, "Success %") == "0.0"
     for tab in window.tabs.tabs():
         window.tabs.select(tab)
@@ -144,3 +144,85 @@ def test_all_method_status_rows_stay_visible_and_update_independently(window):
     window.details()
     assert "TIMEOUT" in window.inspector.get("1.0", "end")
     assert "TCP + DNSSEC" in window.inspector.get("1.0", "end")
+
+
+def encrypted_profile(window):
+    resolvers = tuple(replace(resolver, tls_name="dns.corp.example", https_url="https://dns.corp.example/dns-query") for resolver in window.profile.resolvers)
+    return replace(window.profile, resolvers=resolvers)
+
+
+def test_apply_commits_all_checkbox_edits_without_add_and_roundtrips_file(window, tmp_path, monkeypatch):
+    from dns_benchmark import monitor_gui
+    window.apply_profile(encrypted_profile(window))
+    editor = ProfileEditor(window, window.profile, window.apply_profile)
+    editor.withdraw()
+    for var in editor.method_vars.values():
+        var.set(True)
+    for var in (editor.dnssec_var, editor.ad_var, editor.fallback_var):
+        var.set(True)
+    editor.save()  # No Add / update click.
+    check = window.profile.checks[0]
+    assert check.transports == ("udp", "tcp", "tls", "https")
+    assert check.dnssec and check.require_ad and check.udp_fallback
+    path = tmp_path/"saved-profile.json"
+    monkeypatch.setattr(monitor_gui.filedialog, "asksaveasfilename", lambda **kwargs: str(path))
+    window.save_profile()
+    restored = Profile.load(path)
+    reopened = ProfileEditor(window, restored, lambda profile: None)
+    reopened.withdraw()
+    assert all(var.get() for var in reopened.method_vars.values())
+    assert reopened.dnssec_var.get() and reopened.ad_var.get() and reopened.fallback_var.get()
+    assert restored == window.profile
+    reopened.destroy()
+
+
+def test_switching_rows_commits_pending_options_and_cancel_keeps_original(window):
+    profile = replace(encrypted_profile(window), checks=(Check("One", "one.corp.example"), Check("Two", "two.corp.example")))
+    window.apply_profile(profile)
+    editor = ProfileEditor(window, profile, window.apply_profile)
+    editor.withdraw()
+    editor.method_vars["tcp"].set(True)
+    editor.dnssec_var.set(True)
+    editor.checks_tree.selection_set("1")
+    editor.select_row("checks")
+    assert not editor.method_vars["tcp"].get() and not editor.dnssec_var.get()
+    editor.checks_tree.selection_set("0")
+    editor.select_row("checks")
+    assert editor.method_vars["tcp"].get() and editor.dnssec_var.get()
+    editor.destroy()  # Cancel leaves the active profile unchanged.
+    assert window.profile == profile
+
+
+def test_health_reports_each_option_and_comparison_keeps_channel_colors(window):
+    resolver = Resolver("HQ", "192.0.2.53", tls_name="dns.corp.example", https_url="https://dns.corp.example/dns-query")
+    check = Check("Signed app", "signed.corp.example", transports=("udp", "tcp", "tls", "https"), dnssec=True, require_ad=True, udp_fallback=True)
+    window.apply_profile(Profile((resolver,), (check,)))
+    stamp = datetime.now(timezone.utc).isoformat()
+    for target, job in window.monitor.jobs:
+        timeout = target.transport == "tcp"
+        ad = target.transport in ("udp", "https")
+        window.monitor.record(Observation(stamp, target.name, target.address, "", target.family, job.name, job.domain,
+            "A", "tcp-fallback" if target.transport == "udp" else target.transport,
+            "TIMEOUT" if timeout else "NOERROR", None if timeout else 5, ad,
+            dnssec_requested=True, authenticated_data=ad, requested_transport=target.transport, cycle_id=stamp))
+    window.refresh()
+    health = dict(zip(window.health_labels, window.health_matrix))
+    assert health["HQ / Signed app [UDP + DNSSEC] · UDP retry"] == [1]
+    assert health["HQ / Signed app [TCP + DNSSEC] · DNS check"] == [3]
+    assert health["HQ / Signed app [TLS + DNSSEC] · DNSSEC request (DO)"] == [1]
+    assert health["HQ / Signed app [TLS + DNSSEC] · Require AD"] == [3]
+    assert health["HQ / Signed app [HTTPS + DNSSEC] · Require AD"] == [1]
+    assert set(window.comparison_outcome_labels) == set(window.health_labels)
+    assert window.figures["health"].get_figheight() > 4
+    rows = window.selected_rows()
+    colors = [tuple(window.series_color(row)) for row in rows]
+    assert len(set(colors)) == 4
+    plotted = [tuple(bar.get_facecolor()[:3]) for bar in window.figures["comparison"].axes[0].patches[:4]]
+    assert plotted == colors
+    assert len(window.figures["comparison"].axes) == 2
+    failed_bars = window.figures["comparison"].axes[1].patches
+    assert any(bar.get_width() == 100 and bar.get_hatch() == "///" for bar in failed_bars)
+    tcp = next(row for row in rows if "[TCP" in row["channel"])
+    color = window.series_color(tcp)
+    window.check_var.set(tcp["channel"])
+    assert window.series_color(window.selected_rows()[0]) == color

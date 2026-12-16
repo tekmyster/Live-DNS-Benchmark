@@ -272,6 +272,23 @@ class Event:
     detail: str
 
 
+def option_results(sample, check):
+    """Observable option outcomes, without claiming local DNSSEC validation.
+
+    DO proves a DNSSEC request received a complete DNS reply, not signature
+    validity. A retry is exercised only after a truncated UDP response.
+    """
+    reply = sample.status not in ("TIMEOUT", "ERROR", "TRUNCATED") and sample.latency_ms is not None
+    results = {}
+    if check.dnssec:
+        results["DNSSEC request (DO)"] = "Pass" if reply and sample.dnssec_requested else "Fail"
+    if check.require_ad:
+        results["Require AD"] = "Pass" if reply and sample.authenticated_data else "Fail"
+    if check.udp_fallback and (sample.requested_transport or sample.transport) in ("udp", "tcp-fallback"):
+        results["UDP retry"] = ("Pass" if reply else "Fail") if sample.transport == "tcp-fallback" else "Not exercised"
+    return results
+
+
 @dataclass
 class TargetState:
     state: str = "UNKNOWN"

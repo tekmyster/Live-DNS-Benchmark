@@ -319,3 +319,17 @@ def test_answer_change_and_recovery_events_are_both_persisted(tmp_path):
     store.append([(current, events)])
     assert store.connection.execute("SELECT count(*) FROM events").fetchone()[0] == 2
     store.close()
+
+
+def test_option_outcomes_distinguish_request_ad_and_retry():
+    from dns_benchmark.monitor import option_results
+    check = Check("Signed", "signed.corp.example", dnssec=True, require_ad=True, udp_fallback=True)
+    reply = replace(sample(), dnssec_requested=True, authenticated_data=False, requested_transport="udp")
+    assert option_results(reply, check) == {"DNSSEC request (DO)": "Pass", "Require AD": "Fail", "UDP retry": "Not exercised"}
+    retry = replace(reply, transport="tcp-fallback", authenticated_data=True)
+    assert set(option_results(retry, check).values()) == {"Pass"}
+    failed_retry = replace(retry, status="TIMEOUT", latency_ms=None)
+    assert set(option_results(failed_retry, check).values()) == {"Fail"}
+    tcp = replace(reply, requested_transport="tcp", transport="tcp")
+    assert "UDP retry" not in option_results(tcp, check)
+    assert option_results(reply, Check("Plain", "plain.corp.example")) == {}
