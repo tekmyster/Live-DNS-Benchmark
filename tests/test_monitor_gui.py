@@ -46,7 +46,7 @@ def test_dashboard_family_filter_table_and_all_chart_views(window):
     assert len(window.table.get_children()) == 2
     assert "probes in window" in window.summary.get()
     ipv6_row = next(key for key in window.table.get_children() if window.table.item(key, "values")[0] == "HQ6")
-    assert window.table.item(ipv6_row, "values")[4] == "IPv6"
+    assert window.table.set(ipv6_row, "Family") == "IPv6"
     assert len(window.figures["comparison"].axes[0].patches) == 4
     assert window.figures["health"].axes[0].images
     points = list(window.figures["trends"].axes[0].lines[0].get_ydata())
@@ -101,3 +101,46 @@ def test_response_inspection_and_filtered_csv(window, tmp_path, monkeypatch):
         rows = list(csv.DictReader(stream))
     assert len(rows) == 3 and {row["family"] for row in rows} == {"IPv6"}
     assert rows[1]["latency_ms"] == ""
+
+
+def test_all_method_status_rows_stay_visible_and_update_independently(window):
+    from types import SimpleNamespace
+    methods = ("udp", "tcp", "tls", "https")
+    resolver = Resolver("HQ", "192.0.2.53", tls_name="dns.corp.example", https_url="https://dns.corp.example/dns-query")
+    check = Check("Signed app", "signed.corp.example", transports=methods, dnssec=True, require_ad=True)
+    window.apply_profile(Profile((resolver,), (check,)))
+    window.refresh()
+    assert window.check_var.get() == "All checks"
+    assert len(window.table.get_children()) == 4
+    assert all(window.table.set(key, "Health") == "Not checked" for key in window.table.get_children())
+    assert all(window.table.set(key, "Probes") == "0" for key in window.table.get_children())
+    now = datetime.now(timezone.utc).isoformat()
+    for index, (target, job) in enumerate(window.monitor.jobs):
+        timeout = target.transport == "tcp"
+        ad = target.transport in ("udp", "https")
+        window.monitor.record(Observation(now, target.name, target.address, "", target.family, job.name,
+            job.domain, "A", target.transport, "TIMEOUT" if timeout else "NOERROR",
+            None if timeout else 5+index, ad, () if timeout else ("192.0.2.80",),
+            dnssec_requested=True, authenticated_data=ad))
+    window.last_render = None
+    window.refresh()
+    rows = {window.table.set(key, "Domain / method"): key for key in window.table.get_children()}
+    udp = rows["Signed app [UDP + DNSSEC]"]
+    tcp = rows["Signed app [TCP + DNSSEC]"]
+    tls = rows["Signed app [TLS + DNSSEC]"]
+    assert window.table.set(udp, "DNSSEC") == "AD asserted"
+    assert window.table.set(udp, "Success %") == "100.0"
+    assert window.table.set(tcp, "Last result") == "TIMEOUT · failed"
+    assert window.table.set(tcp, "Latest ms") == "—"
+    assert window.table.set(tcp, "Timeout %") == "100.0"
+    assert window.table.set(tls, "DNSSEC") == "AD missing"
+    assert window.table.set(tls, "Success %") == "0.0"
+    for tab in window.tabs.tabs():
+        window.tabs.select(tab)
+        window.update_idletasks()
+        assert str(window.table.master) == str(window.metrics_frame)
+        assert str(window.metrics_frame) in window.dashboard.panes()
+    window.table.selection_set(tcp)
+    window.details()
+    assert "TIMEOUT" in window.inspector.get("1.0", "end")
+    assert "TCP + DNSSEC" in window.inspector.get("1.0", "end")

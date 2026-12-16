@@ -56,12 +56,19 @@ thresholds, and failure/recovery debounce counts.
 
 ### Read the dashboard
 
+The **Test status** table stays visible above every chart. All configured tests
+are shown by default, with one row per resolver/domain/method. It shows the latest
+DNS result and latency, DNSSEC AD assertion, success and timeout rates, and rolling
+latency statistics. Unmeasured tests show no samples and blank timings. Use the
+scrollbars for additional tests/columns, or drag the divider to resize the table.
+Double-click a row or press Enter to inspect that test's latest response.
+
 - **Timeline** plots actual probe start times in UTC and DNS response time in ms.
   Missing responses and collection gaps break the line. A response status strip,
   timed failure crosses and answer-change markers expose problems behind averages.
   Click a point or select a response to inspect its exact answer, status, method
   and DNSSEC flags.
-- **Resolvers** compares healthy-response median/P95 and shows success %, timeout %,
+- **Comparison** compares healthy-response median/P95; the status table shows success %, timeout %,
   spread (IQR), probe count and current health per method. Domain/method, resolver,
   IP-family and rolling-window filters apply to tables and charts.
 - **Health history** shows completed probe cycles, including slow, failed and

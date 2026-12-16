@@ -266,20 +266,34 @@ class MonitorWindow(tk.Toplevel):
         self.resolver_select.bind("<<ComboboxSelected>>", self.filter_changed)
         self.scope_note = tk.StringVar(value="Charts show up to 12 series; use Check and Resolver to focus.")
         ttk.Label(time_filters, textvariable=self.scope_note).pack(side="left", padx=12)
-        self.tabs = ttk.Notebook(self)
-        self.tabs.pack(fill="both", expand=True, padx=18)
-        overview = ttk.Frame(self.tabs)
-        self.tabs.add(overview, text="Resolvers")
-        columns = ("Resolver", "IP address", "Domain / method", "Site", "Family", "Health", "Success %", "Timeout %", "Median ms", "P95 ms", "IQR ms", "Probes")
-        self.table = ttk.Treeview(overview, columns=columns, show="headings", height=7)
+        self.dashboard = ttk.Panedwindow(self, orient="vertical")
+        self.dashboard.pack(fill="both", expand=True, padx=18)
+        self.metrics_frame = ttk.LabelFrame(self.dashboard, text="Test status · one row per resolver, domain and connection method", padding=6)
+        self.dashboard.add(self.metrics_frame, weight=1)
+        self.metrics_frame.columnconfigure(0, weight=1)
+        self.metrics_frame.rowconfigure(0, weight=1)
+        columns = ("Resolver", "Domain / method", "Health", "Last result", "Latest ms", "DNSSEC", "Success %", "Timeout %", "Median ms", "P95 ms", "Probes", "IP address", "Site", "Family", "IQR ms")
+        self.table = ttk.Treeview(self.metrics_frame, columns=columns, show="headings", height=5)
+        widths = {"Resolver": 135, "Domain / method": 235, "Health": 90, "Last result": 130,
+                  "DNSSEC": 110, "IP address": 200, "Site": 100, "Family": 80}
+        numeric = {"Latest ms", "Success %", "Timeout %", "Median ms", "P95 ms", "Probes", "IQR ms"}
         for col in columns:
             self.table.heading(col, text=col)
-            self.table.column(col, width=80, minwidth=55, anchor="w" if col in columns[:6] else "e")
-        self.table.column("Resolver", width=150, minwidth=100)
-        self.table.column("IP address", width=200, minwidth=150)
-        self.table.pack(fill="x", side="top")
+            self.table.column(col, width=widths.get(col, 85), minwidth=65, stretch=False,
+                              anchor="e" if col in numeric else "w")
+        self.table.grid(row=0, column=0, sticky="nsew")
+        table_y = ttk.Scrollbar(self.metrics_frame, orient="vertical", command=self.table.yview)
+        table_y.grid(row=0, column=1, sticky="ns")
+        table_x = ttk.Scrollbar(self.metrics_frame, orient="horizontal", command=self.table.xview)
+        table_x.grid(row=1, column=0, sticky="ew")
+        self.table.configure(yscrollcommand=table_y.set, xscrollcommand=table_x.set)
+        self.table.tag_configure("failed", foreground="#a32e40")
         self.table.bind("<Double-1>", self.details)
         self.table.bind("<Return>", self.details)
+        self.tabs = ttk.Notebook(self.dashboard)
+        self.dashboard.add(self.tabs, weight=3)
+        overview = ttk.Frame(self.tabs)
+        self.tabs.add(overview, text="Comparison")
         self.figures, self.canvases = {}, {}
         for name, title, frame in (("comparison", "", overview), ("trends", "Timeline", None),
                                    ("health", "Health history", None)):
@@ -344,7 +358,7 @@ class MonitorWindow(tk.Toplevel):
     def configure_filters(self):
         values = ("All checks",) + self.monitor.check_labels if self.monitor else ("All checks",)
         self.check_select.configure(values=values)
-        self.check_var.set(values[1] if len(values) > 1 else "All checks")
+        self.check_var.set("All checks")
         self.resolver_select.configure(values=("All resolvers",) + tuple(r.name for r in self.profile.resolvers) if self.profile else ("All resolvers",))
         self.resolver_var.set("All resolvers")
 
@@ -451,16 +465,25 @@ class MonitorWindow(tk.Toplevel):
             for item in self.table.get_children():
                 if item not in [row["row_id"] for row in rows]:
                     self.table.delete(item)
+            checks_by_key = {(target.name, check.name): check for target, check in self.monitor.jobs}
             for index, row in enumerate(rows):
                 resolver, stats = row["resolver"], row["stats"]
-                values = (resolver.name, resolver.address, row["channel"], resolver.site or "—", resolver.family, STATE_LABEL[row["state"]],
-                          fmt(stats["availability_pct"]), fmt(stats["timeout_pct"]), fmt(stats["median_ms"]), fmt(stats["p95_ms"]),
-                          fmt(stats["iqr_ms"]), stats["attempts"])
+                latest = row["samples"][-1] if row["samples"] else None
+                check = checks_by_key[(resolver.name, row["channel"])]
+                dnssec = "Not requested"
+                if check.dnssec:
+                    dnssec = "Not checked" if latest is None else "No reply" if latest.latency_ms is None else "AD asserted" if latest.authenticated_data else "AD missing" if check.require_ad else "AD absent"
+                result = "No samples" if latest is None else latest.status + (" · failed" if not latest.healthy else "")
+                values = (resolver.name, row["channel"], STATE_LABEL[row["state"]], result,
+                          fmt(latest.latency_ms if latest else None, 2), dnssec,
+                          fmt(stats["availability_pct"]), fmt(stats["timeout_pct"]), fmt(stats["median_ms"]),
+                          fmt(stats["p95_ms"]), stats["attempts"], resolver.address, resolver.site or "—", resolver.family, fmt(stats["iqr_ms"]))
+                tags = ("failed",) if latest and not latest.healthy else ()
                 if self.table.exists(row["row_id"]):
-                    self.table.item(row["row_id"], values=values)
+                    self.table.item(row["row_id"], values=values, tags=tags)
                     self.table.move(row["row_id"], "", index)
                 else:
-                    self.table.insert("", "end", iid=row["row_id"], values=values)
+                    self.table.insert("", "end", iid=row["row_id"], values=values, tags=tags)
             events = self.monitor.event_snapshot()
             signature = (self.monitor.rounds, self.check_var.get(), self.family_var.get(), self.window_var.get(), self.resolver_var.get(), len(events),
                          tuple((row["row_id"], len(row["samples"]), row["state"]) for row in rows))
@@ -670,20 +693,17 @@ class MonitorWindow(tk.Toplevel):
     def details(self, event=None):
         if not self.table.selection() or not self.monitor:
             return
-        selected = next(row for row in self.selected_rows() if row["row_id"] == self.table.selection()[0])
-        resolver_name = selected["resolver"].name
-        resolver_info = next(value for value in self.profile.resolvers if value.name == resolver_name)
-        lines = [f"{resolver_info.address} · {resolver_info.family} · {resolver_info.site or 'No site'}", ""]
-        for (resolver, check), (state, samples) in self.monitor.snapshot()[0].items():
-            if resolver == resolver_name and samples:
-                sample = samples[-1]
-                lines.extend([f"{check} · {sample.timestamp}", f"{sample.domain} {sample.record_type} · {sample.status} · {sample.transport.upper()}",
-                              "; ".join(sample.answers) or "No answer records", sample.detail, ""])
-        messagebox.showinfo(resolver_name, "\n".join(lines) or "No completed checks yet.", parent=self)
+        selected = next((row for row in self.selected_rows() if row["row_id"] == self.table.selection()[0]), None)
+        if selected and selected["samples"]:
+            self.inspect_sample(selected["samples"][-1])
+            self.tabs.select(self.timeline_frame)
+        else:
+            messagebox.showinfo("Test status", "No completed probes for this test in the selected window.", parent=self)
 
     def help(self):
         detail = self.runner.error if self.runner and self.runner.error else ""
         messagebox.showinfo("Measurement guide", "Probes run from this computer, using only your configured resolver IPs and DNS names. Site labels identify resolvers, not remote probe locations.\n\n"
+            "Test status stays visible above every chart. Each row is one resolver/domain/method, with its latest DNS result, latency and DNSSEC AD assertion alongside separate rolling metrics. All checks are shown by default. Double-click a row or press Enter to inspect that test. DNSSEC AD is a resolver assertion, not local signature validation.\n\n"
             "Success % = healthy completed probes / all completed probes in the rolling window. This is sampled availability, not wall-clock uptime. Expected NXDOMAIN can be healthy. Allowed address checks detect unexpected answers.\n\n"
             "Timeline plots timed DNS replies, including failed-check replies marked x. Missing replies and collection gaps stay gaps; the lower strip includes the last 240 completed probes per visible series. Diamonds mark changed answer sets. Select points or timestamped Responses rows for exact results. Responses shows the latest 500 filtered samples; CSV exports the full filtered window; reports cover all retained channels.\n\n"
             "Median, P95 and IQR use healthy checks only. IQR describes jitter. Every configured connection method has a separate series/check label. Repeated names may use resolver caches.\n\n"
