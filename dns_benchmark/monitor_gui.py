@@ -766,7 +766,7 @@ class MonitorWindow(tk.Toplevel):
         self.health_page.set(page)
         self.health_page_select.configure(values=tuple(range(1, pages+1)))
         start = (page-1)*24
-        self.health_scope.set(f"Channels {start+1}–{min(start+24, len(rows))} of {len(rows)} · page {page}/{pages} · failures first · click a cell for details")
+        self.health_scope.set(f"Channels {start+1}–{min(start+24, len(rows))} of {len(rows)} · page {page}/{pages} · last 60 cycles · failures first · click a cell for details")
         rows = rows[start:start+24]
         self.health_cells = []
         timestamps = sorted({sample.cycle_id or sample.timestamp for row in rows for sample in row["samples"]})[-60:]

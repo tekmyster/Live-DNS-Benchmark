@@ -322,3 +322,24 @@ def test_failed_retry_wins_over_not_exercised_in_same_cycle(window):
     row = next(index for index, label in enumerate(window.health_labels) if label.endswith("UDP retry"))
     assert window.health_matrix[row] == [3]
     assert window.health_cells[row][0][0] == failed
+
+
+def test_older_failure_remains_inspectable_outside_the_sixty_cycle_chart(window):
+    target = window.profile.resolvers[0]
+    check = window.profile.checks[0]
+    window.apply_profile(Profile((target,), (check,), history_samples=100))
+    now = datetime.now(timezone.utc)
+    for index in range(61):
+        stamp = (now-timedelta(seconds=61-index)).isoformat()
+        window.monitor.record(Observation(stamp, target.name, target.address, "", target.family, check.name, check.domain,
+            "A", "udp", "TIMEOUT" if index == 0 else "NOERROR", None if index == 0 else 5, index != 0,
+            detail="Earlier DNS timeout" if index == 0 else "", cycle_id=stamp))
+    window.refresh()
+    assert len(window.health_matrix[0]) == 60 and set(window.health_matrix[0]) == {1}
+    key = window.failures.get_children()[0]
+    assert window.failures.set(key, "Latest") == "Pass"
+    assert window.failures.set(key, "Reason") == "Earlier DNS timeout"
+    assert "last 60 cycles" in window.health_scope.get()
+    window.failures.selection_set(key)
+    window.select_failure()
+    assert "Earlier DNS timeout" in window.result_detail.get("1.0", "end")

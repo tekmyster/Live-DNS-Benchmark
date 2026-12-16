@@ -82,7 +82,8 @@ Double-click a row or press Enter to inspect that test's latest response.
   the timeline when filters or sorting change. The status table shows success %, timeout %,
   spread (IQR), probe count and current health per method. Domain/method, resolver,
   IP-family and rolling-window filters apply to tables and charts.
-- **Health history** shows completed probe cycles, with separate rows for each
+- **Health history** plots the last 60 completed cycles in the selected window,
+  with separate rows for each
   DNS check and its enabled DNSSEC request, required AD and UDP retry outcomes.
   Pass, slow, fail, not exercised and unmeasured have distinct states; scroll
   vertically to see every option for the displayed channels. Health covers **all**

@@ -21,11 +21,12 @@ from dns_benchmark.monitor import (Check, Event, HistoryStore, Monitor, Observat
 @pytest.fixture
 def dns_server():
     sockets, threads, errors = [], [], []
-    def start(ip="127.0.0.1", transport="udp", status="NOERROR", answer=None, truncate=False, port=0):
+    def start(ip="127.0.0.1", transport="udp", status="NOERROR", answer=None, truncate=False, port=0, bound_socket=None):
         family = socket.AF_INET6 if ":" in ip else socket.AF_INET
-        server = socket.socket(family, socket.SOCK_STREAM if transport == "tcp" else socket.SOCK_DGRAM)
+        server = bound_socket if bound_socket is not None else socket.socket(family, socket.SOCK_STREAM if transport == "tcp" else socket.SOCK_DGRAM)
         try:
-            server.bind((ip, port))
+            if bound_socket is None:
+                server.bind((ip, port))
         except OSError:
             server.close()
             if family == socket.AF_INET6:
@@ -117,8 +118,22 @@ def test_expected_negative_answer_is_success(dns_server):
 
 
 def test_truncated_udp_falls_back_to_tcp_with_actual_transport(dns_server):
-    port = dns_server(truncate=True)
-    dns_server(transport="tcp", port=port, answer="192.0.2.80")
+    # UDP's ephemeral allocator may choose a Windows TCP-excluded port. Hold
+    # both sockets before starting the responders; retry allocation, not probes.
+    for _ in range(20):
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            tcp.bind(("127.0.0.1", 0))
+            udp.bind(("127.0.0.1", tcp.getsockname()[1]))
+            break
+        except OSError:
+            tcp.close()
+            udp.close()
+    else:
+        pytest.fail("Could not allocate a shared loopback UDP/TCP test port")
+    port = dns_server(transport="tcp", answer="192.0.2.80", bound_socket=tcp)
+    dns_server(truncate=True, bound_socket=udp)
     result = probe(Resolver("HQ", "127.0.0.1", port=port), Check("Web", "web.corp.example", udp_fallback=True), 1)
     assert result.healthy and result.transport == "tcp-fallback"
 
