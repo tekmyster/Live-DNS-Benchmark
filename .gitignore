@@ -11,3 +11,7 @@ dns_benchmark*.xlsx
 dns_benchmark*.csv
 
 .gui-test-tmp/
+
+*.sqlite3
+*.sqlite3-*
+.monitor-test-tmp/

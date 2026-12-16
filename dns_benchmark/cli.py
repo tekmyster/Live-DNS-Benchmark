@@ -41,7 +41,9 @@ def load_inputs(args):
         domains.extend(parse_lines(args.fqdn_file.read_text(encoding="utf-8-sig")))
     elif not domains and Path("servers.ls").exists():
         domains.extend(parse_lines(Path("servers.ls").read_text(encoding="utf-8-sig")))
-    domains = validate_domains(domains or ["google.com"])
+    if not domains:
+        raise ValueError("Configure corporate DNS names with --domain or --fqdn-file.")
+    domains = validate_domains(domains)
     servers = list(args.server or [])
     if args.dns_file:
         servers.extend(parse_lines(args.dns_file.read_text(encoding="utf-8-sig")))
